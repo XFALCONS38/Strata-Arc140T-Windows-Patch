@@ -9,8 +9,8 @@ graphics driver 32.0.101.8860. Every number here comes from that laptop. Nothing
 The section "Built on upstream Strata" at the end lists what this patch uses from the original project.
 
 The engine changes are the commits listed below; this folder adds the launcher, the test scripts and this report.
-[The patch compared with the Strata version it is based on](../../../../../../compare/7db50583baa0cb355bcb156cd51651260c771546...arc-140t)
-shows every changed line.
+GitHub's compare view of this repository at `compare/7db50583baa0cb355bcb156cd51651260c771546...arc-140t` (the Strata version the
+patch is based on against this branch) shows every changed line.
 
 ## Contents
 

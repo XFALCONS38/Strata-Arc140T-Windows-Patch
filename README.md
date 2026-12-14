@@ -12,7 +12,7 @@
 > **What the patch is** - everything else in this repository is upstream Strata, unchanged:
 > - The report, with setup, every measurement and how it was taken: [engine/sycl/windows/arc140t/README.md](engine/sycl/windows/arc140t/README.md)
 > - The launcher, test scripts and raw results: [engine/sycl/windows/arc140t/](engine/sycl/windows/arc140t/)
-> - Every engine change, line by line: [the patch compared with the Strata version it is based on](../../compare/7db50583baa0cb355bcb156cd51651260c771546...arc-140t)
+> - Every engine change, line by line: GitHub's compare view of this repository at `compare/7db50583baa0cb355bcb156cd51651260c771546...arc-140t` (the Strata version the patch is based on against this branch)
 > - A marked pointer in [docs/INTEL_ARC.md](docs/INTEL_ARC.md#windows-an-integrated-arc-140t-added-in-this-fork) and this box
 >
 > **Should work on:** Core Ultra 200H laptops with Arc 140T or Arc 130T graphics and 32 GB RAM (untested except the 255H).
