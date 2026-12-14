@@ -14,6 +14,7 @@
 // set, small enough that the SwiGLU outputs keep a finite fp16 q8_1 scale.
 #define DPCT_PROFILING_ENABLED
 #include <sycl/sycl.hpp>
+#include <chrono>
 #include <dpct/dpct.hpp>
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/core/geometry.hpp"
@@ -748,6 +749,142 @@ void kq_bench(dpct::queue_ptr s, std::mt19937& rng, int nl, bool host) {
     dpct::destroy_event(e1);
 }
 
+// ------------------------------------------------------------------------------------------------ --qwen4bench [NL]
+// Qwen4-35B-A3B's expert shapes (2048 x 512, 8 experts a token) in the three format pairs of the UD-IQ3_XXS file
+// (IQ3_XXS/IQ3_S, IQ4_XS/Q4_K, IQ3_S/IQ4_XS): microseconds per grouped call, the expert bytes it reads and the GB/s,
+// for one token (8 groups of 1) and an MTP window of 4 tokens (24 groups, 32 entries).  NL layers per graph, each with
+// its own experts, so the weights stream from memory.  The first line is the ceiling: a plain read of the same kind of
+// arena (16-byte loads, one work-group per 64 KiB) - what the memory gives a kernel that only reads.
+class Qwen4ReadCeiling;
+void qwen4_bench(dpct::queue_ptr s, std::mt19937& rng, int nl) {
+    const int pairs[][2] = {{18, 21}, {23, 12}, {21, 23}};
+    std::vector<int> w1(8, 1), w4(16, 1);
+    w4.insert(w4.end(), 8, 2);                                  // 24 groups, 32 entries
+    // "in a 5-token window": the engine's verify launch is sized for its widest window (--spec 3: 5 tokens, 40 entries)
+    // whatever the window holds, so a one-token step runs 8 groups in a grid built for 40
+    const struct { const char* what; int T; const std::vector<int>* sizes; } shapes[] = {
+        {"1 token, 8x1", 1, &w1}, {"1 token in a 5-token window", 5, &w1}, {"4 tokens, 24 groups / 32", 4, &w4}};
+    dpct::event_ptr e0 = new sycl::event(), e1 = new sycl::event();
+    {   // the ceiling: read 512 MiB once, 16 bytes per load, a sum per work-item so nothing is optimised away
+        const size_t bytes = (size_t) 512 << 20, n16 = bytes / 16;
+        sycl::uint4* a = dalloc<sycl::uint4>(n16);
+        uint32_t* sink = dalloc<uint32_t>(1024);
+        s->memset(a, 1, bytes).wait();
+        std::vector<float> t;
+        for (int i = 0; i < 12; ++i) {
+            const auto t0 = std::chrono::steady_clock::now();
+            s->parallel_for<Qwen4ReadCeiling>(sycl::nd_range<1>(n16 / 16, 256), [=](sycl::nd_item<1> it) {
+                const size_t i0 = it.get_global_id(0) * 16;
+                uint32_t acc = 0;
+                #pragma unroll
+                for (int j = 0; j < 16; ++j) { const sycl::uint4 v = a[i0 + j]; acc ^= v.x() ^ v.y() ^ v.z() ^ v.w(); }
+                if (acc == 0x9e3779b9u) sink[it.get_local_id(0)] = acc;
+            }).wait();
+            const float us = std::chrono::duration<float, std::micro>(std::chrono::steady_clock::now() - t0).count();
+            if (i >= 2) t.push_back(us);
+        }
+        std::printf("\n--qwen4bench: %d layers per graph, each its own experts; us per call (wall clock, median of 7)\n", nl);
+        std::printf("  ceiling: plain 16-byte reads of 512 MiB  %8.1f us  %6.1f GB/s\n", median(t), bytes / 1e3 / median(t));
+        sycl::free(a, dpct::get_in_order_queue());
+        sycl::free(sink, dpct::get_in_order_queue());
+    }
+    {   // the fixed cost of one kernel in a graph: 400 kernels that do almost nothing (one work-group of 256, one
+        // store each), recorded in order from this queue like the engine's window, launched 10 times, wall clock
+        uint32_t* tiny = dalloc<uint32_t>(256);
+        for (const int wgs : {1, 64}) {
+            dpct::experimental::command_graph_ptr g;
+            dpct::experimental::begin_recording(s);
+            for (int k = 0; k < 400; ++k)
+                s->parallel_for<class Qwen4TinyKernel>(sycl::nd_range<1>(256 * wgs, 256), [=](sycl::nd_item<1> it) {
+                    if (it.get_global_id(0) == 0) tiny[0] += 1u;
+                });
+            dpct::experimental::end_recording(s, &g);
+            auto* ge = new sycl::ext::oneapi::experimental::command_graph<
+                sycl::ext::oneapi::experimental::graph_state::executable>(g->finalize());
+            delete g;
+            std::vector<float> t;
+            for (int i = 0; i < 9; ++i) {
+                const auto t0 = std::chrono::steady_clock::now();
+                for (int r = 0; r < 10; ++r) s->ext_oneapi_graph(*ge);
+                s->wait();
+                const float us = std::chrono::duration<float, std::micro>(std::chrono::steady_clock::now() - t0).count() / 4000.0f;
+                if (i >= 2) t.push_back(us);
+            }
+            delete ge;
+            std::printf("  launch cost: one near-empty kernel (%d work-group%s) in a graph  %8.2f us\n", wgs, wgs > 1 ? "s" : "", median(t));
+        }
+        sycl::free(tiny, dpct::get_in_order_queue());
+    }
+    for (const auto& pr : pairs) {
+        for (const auto& sh : shapes) {
+            Setup S(pr[0], pr[1], 2048, 512, sh.T, 8, 24, rng, s);
+            const int ng = S.plan_sizes(*sh.sizes, 0, rng);
+            uint8_t* arena = dalloc<uint8_t>(S.slot * (size_t) (nl * ng));
+            std::vector<unsigned long long*> lp;
+            for (int l = 0; l < nl; ++l) {
+                std::vector<unsigned long long> p;
+                for (int j = 0; j < ng; ++j) {
+                    uint8_t* d = arena + S.slot * (size_t) (l * ng + j);
+                    dpct::get_in_order_queue().memcpy(d, S.blobs + S.slot * (size_t) (j % S.n_blobs), S.L.bytes).wait();
+                    p.push_back((unsigned long long) d);
+                }
+                unsigned long long* dp = dalloc<unsigned long long>(p.size());
+                dpct::get_in_order_queue().memcpy(dp, p.data(), p.size() * 8).wait();
+                lp.push_back(dp);
+            }
+            dpct::experimental::command_graph_ptr g;
+            dpct::experimental::begin_recording(s);
+            for (int l = 0; l < nl; ++l)
+                k::native_expert_grouped(S.L, lp[l], S.start, S.n, S.dst, S.tok, S.cap, S.cap, S.xq, S.scr, S.out, s, 0);
+            dpct::experimental::end_recording(s, &g);
+            auto* ge = new sycl::ext::oneapi::experimental::command_graph<
+                sycl::ext::oneapi::experimental::graph_state::executable>(g->finalize());
+            delete g;
+            // wall clock: 10 graph launches back to back, then a wait (the event pair around a graph launch reads
+            // ~0 on Windows' Level Zero v2), per call = total / (10 * nl); median of 7 rounds after 2 warm-ups
+            std::vector<float> t;
+            for (int i = 0; i < 9; ++i) {
+                const auto t0 = std::chrono::steady_clock::now();
+                for (int r = 0; r < 10; ++r) s->ext_oneapi_graph(*ge);
+                s->wait();
+                const float us = std::chrono::duration<float, std::micro>(std::chrono::steady_clock::now() - t0).count() / (10.0f * nl);
+                if (i >= 2) t.push_back(us);
+            }
+            const double mb = (double) ng * (double) S.L.bytes / 1e6, us = median(t);
+            std::printf("  %-7s/%-6s %-26s %8.2f us  %6.2f MB  %6.1f GB/s\n", name_of(pr[0]), name_of(pr[1]), sh.what, us,
+                        mb, mb * 1e3 / us);
+            // QWEN4BENCH_SUSTAIN=N: the first pair's one-token shape again for N seconds without a pause, a line every
+            // 5 s - whether the GPU keeps its clock under a sustained load (a decode keeps it busy for minutes)
+            static const int sustain = [] { const char* v = std::getenv("QWEN4BENCH_SUSTAIN"); return v ? std::atoi(v) : 0; }();
+            if (sustain > 0 && &pr == &pairs[0] && &sh == &shapes[0]) {
+                const auto start = std::chrono::steady_clock::now();
+                auto mark = start;
+                long calls = 0;
+                for (;;) {
+                    for (int r = 0; r < 10; ++r) s->ext_oneapi_graph(*ge);
+                    s->wait();
+                    calls += 10L * nl;
+                    const auto now = std::chrono::steady_clock::now();
+                    const double since = std::chrono::duration<double>(now - mark).count();
+                    if (since >= 5.0) {
+                        const double at = std::chrono::duration<double>(now - start).count();
+                        std::printf("    sustained %5.0f s: %8.2f us per call  %6.1f GB/s\n", at, since * 1e6 / calls,
+                                    mb * calls / since / 1e3);
+                        std::fflush(stdout);
+                        mark = now; calls = 0;
+                        if (at >= sustain) break;
+                    }
+                }
+            }
+            delete ge;
+            for (auto* p : lp) sycl::free(p, dpct::get_in_order_queue());
+            sycl::free(arena, dpct::get_in_order_queue());
+        }
+    }
+    dpct::destroy_event(e0);
+    dpct::destroy_event(e1);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -756,6 +893,11 @@ int main(int argc, char** argv) {
     ck(DPCT_CHECK_ERROR(s = dpct::get_current_device().create_queue(true)),
        "stream");
     std::mt19937 rng(316);
+    if (argc > 1 && std::string(argv[1]) == "--qwen4bench") {   // timings only, Qwen4-35B-A3B's expert shapes
+        qwen4_bench(s, rng, argc > 2 ? std::atoi(argv[2]) : 40);
+        dpct::get_current_device().destroy_queue(s);
+        return 0;
+    }
     if (argc > 1 && std::string(argv[1]) == "--kqbench") {   // timings only (the checks: run without arguments)
         kq_bench(s, rng, argc > 2 ? std::atoi(argv[2]) : 16, argc > 3 && std::string(argv[3]) == "host");
         dpct::get_current_device().destroy_queue(s);
