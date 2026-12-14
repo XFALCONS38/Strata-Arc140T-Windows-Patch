@@ -88,8 +88,9 @@ if(_sycl_aot_devs MATCHES "(^|,)spir64(,|$)")
 endif()
 if(_sycl_aot_devs MATCHES "^(bmg|lnl)" AND NOT _sycl_with_spir64 AND NOT _sycl_aot_devs MATCHES "(acm|dg2)")
   add_compile_definitions(STRATA_XMX_SG16=1)   # pure Xe2 AOT: SG16 joint_matrix 8x16x16 + ESIMD DPAS only
-elseif(_sycl_aot_devs MATCHES "^(acm|dg2)" AND NOT _sycl_with_spir64 AND NOT _sycl_aot_devs MATCHES "(bmg|lnl)")
-  add_compile_definitions(STRATA_XMX_SG8_ONLY=1)   # pure Alchemist AOT: SG8 joint_matrix 8x8x16 only
+elseif(_sycl_aot_devs MATCHES "^(acm|dg2|arl-h|arl_h)" AND NOT _sycl_with_spir64 AND NOT _sycl_aot_devs MATCHES "(bmg|lnl)")
+  # pure Alchemist AOT, or Arrow Lake-H (Arc 130T / 140T: Xe-LPG+ with Alchemist's XMX): SG8 joint_matrix 8x8x16 only
+  add_compile_definitions(STRATA_XMX_SG8_ONLY=1)
 elseif(_sycl_aot_devs MATCHES "^pvc")
   add_compile_definitions(STRATA_NO_DG2_XMX=1)   # Xe-HPC
 endif()
@@ -575,6 +576,9 @@ if(STRATA_SYCL_PARITY)   # (the option is declared above, next to STRATA_OWN_CPU
   add_executable(runtime_files_test ${CMAKE_CURRENT_SOURCE_DIR}/src/core/runtime_files_test.cpp)   # #5914: the loaded runtime files (host only)
   target_include_directories(runtime_files_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   add_test(NAME runtime_files_test COMMAND runtime_files_test)
+  add_executable(intel_gpu_names_test ${CMAKE_CURRENT_SOURCE_DIR}/src/core/intel_gpu_names_test.cpp)   # Arc 130T / 140T by name (host only)
+  target_include_directories(intel_gpu_names_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  add_test(NAME intel_gpu_names_test COMMAND intel_gpu_names_test)
   # Host-only: the conversation cache's SSD tier - its folder per engine process and its budget (conversation_spill.hpp).
   # No GPU, no model; the same source the CUDA/HIP engine builds under STRATA_BUILD_CONVERSATION_TESTS.
   add_executable(conversation_spill_test ${STRATA_ROOT}/src/core/conversation_spill_test.cpp ${STRATA_ROOT}/src/core/conversation_file.cpp)

@@ -49,10 +49,26 @@ def keep_symbols() -> bool:
     return os.environ.get("STRATA_KEEP_SYMBOLS", "1") != "0"
 
 
+#: --aot words that mean "no AOT": SPIR-V device code, compiled by the driver for the GPU it finds at the first start (JIT). The
+#: development route for a GPU nobody has an AOT recipe for yet, e.g. the Arc 140T (Arrow Lake-H) before `--aot arl-h` is proven.
+JIT_WORDS = ("jit", "spir64", "none", "")
+
+
+def aot_device_list(aot: str) -> str:
+    """The STRATA_SYCL_AOT value for --aot: "" for JIT (see JIT_WORDS), else the device list as given (bmg-g31, arl-h, ...)."""
+    return "" if aot.strip().lower() in JIT_WORDS else aot.strip()
+
+
+def package_archs(aot: str) -> list[str]:
+    """The --arch words the package records: the AOT devices, or "spir64" for a JIT build."""
+    dev = aot_device_list(aot)
+    return [x.strip() for x in dev.replace(";", ",").split(",") if x.strip()] or ["spir64"]
+
+
 def configure_flags(aot: str, extra: list[str], symbols: bool) -> list[str]:
     """The release's engine configure flags (CMake defaults for everything not named).  `symbols` adds -DSTRATA_KEEP_SYMBOLS=ON as the LAST flag of the release line: engine/cmake/strata_symbols.cmake
     then gives the host compile `/clang:-Xarch_host /clang:-g1` and the linker /DEBUG /OPT:REF /OPT:ICF /INCREMENTAL:NO /PDBALTPATH:%_PDB%; no optimisation level, no define, no device flag."""
-    cfg = ["-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_C_COMPILER=icx", "-DCMAKE_CXX_COMPILER=icx", "-DSTRATA_SYCL_PARITY=OFF", f"-DSTRATA_SYCL_AOT={aot}"]
+    cfg = ["-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_C_COMPILER=icx", "-DCMAKE_CXX_COMPILER=icx", "-DSTRATA_SYCL_PARITY=OFF", f"-DSTRATA_SYCL_AOT={aot_device_list(aot)}"]
     if symbols:
         cfg.append("-DSTRATA_KEEP_SYMBOLS=ON")
     return cfg + extra
@@ -107,7 +123,8 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--oneapi", required=True, help="the Intel oneAPI folder (setvars.bat, compiler/latest/bin; DPC++ icx 2026.x)")
     ap.add_argument("--vcvars", required=True, help="vcvars64.bat of Visual Studio")
-    ap.add_argument("--aot", default="bmg-g31", help="the AOT device list of the GPU code, e.g. bmg-g31 (Arc Pro B70); the Windows package has no SPIR-V fallback")
+    ap.add_argument("--aot", default="bmg-g31", help="the AOT device list of the GPU code, e.g. bmg-g31 (Arc Pro B70) or arl-h (Arc 130T / 140T); "
+                    "'jit' builds SPIR-V instead, compiled for the GPU at the first start (an AOT list has no SPIR-V fallback)")
     ap.add_argument("--exe", type=Path, default=None, help="package this strata.exe instead of building (its build must be the Windows no-oneMKL one)")
     ap.add_argument("--build-dir", type=Path, default=None)
     ap.add_argument("--out", type=Path, default=None)
@@ -159,7 +176,7 @@ def main(argv=None) -> int:
     try:
         shutil.copy2(exe, stage / "strata.exe")
         (stage / "BUILD.json").write_text(
-            '{"version": "%s", "source": "tools/packaging/build_sycl_windows.py", "backend": "sycl", "sycl": "oneAPI DPC++ (AOT %s)", "portable": false}\n' % (ver, a.aot),
+            '{"version": "%s", "source": "tools/packaging/build_sycl_windows.py", "backend": "sycl", "sycl": "oneAPI DPC++ (%s)", "portable": false}\n' % (ver, ("AOT " + aot_device_list(a.aot)) if aot_device_list(a.aot) else "JIT, SPIR-V"),
             encoding="utf-8")
         (stage / "licenses").mkdir()
         lic = REPO / "LICENSE"
@@ -175,7 +192,7 @@ def main(argv=None) -> int:
         search = ["--search", str(sbin), "--search", str(Path(a.oneapi) / "tcm" / "latest" / "bin")]
         for d in vc_redist_dirs(a.vcvars):
             search += ["--search", d]
-        archs = [x.strip() for x in a.aot.replace(";", ",").split(",") if x.strip()]
+        archs = package_archs(a.aot)
         arch_args = [item for x in archs for item in ("--arch", x)]
         out.mkdir(parents=True, exist_ok=True)
         cmd = [a.python, str(PACK / "package_engine.py"), "--src", str(stage), "--backend", "sycl", "--version", ver, "--out", str(out), *arch_args,
