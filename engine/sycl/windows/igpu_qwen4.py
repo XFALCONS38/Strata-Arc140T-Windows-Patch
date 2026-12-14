@@ -48,8 +48,13 @@ INTEL_IGPU = {"7d51": ("Arc 140T / 130T (Arrow Lake-H, Xe-LPG+)", True), "7dd1":
 #: The engine settings of strata-sycl-native.sh (the Linux launcher for integrated Arc GPUs), for the run config's "env".  The server
 #: sets ONEAPI_DEVICE_SELECTOR=level_zero:gpu itself for a sycl config.  SYCL_CACHE_PERSISTENT=1: the JIT build compiles each kernel at
 #: its first use; the persistent cache keeps that for the next start (the Arc 140T entry of setup_intel.to_sycl_igpu sets it too).
+#: STRATA_ONE_TOKEN_COMMIT=0: a one-token window's GDN recurrence leaves the state to the commit kernel instead of storing it
+#: itself.  Measured on an Arc 140T (Windows, Qwen4-35B-A3B UD-IQ3_XXS, every expert resident): the self-committing variant
+#: took 46 ms of a 125 ms token (30 layers), the split one 3.6 ms; 7.9 -> 11.3 tok/s, the same text at temperature 0.
+#: STRATA_GDN_SG16=0: the 16-lane GDN kernel is opt-in (not bitwise, no faster).
 IGPU_ENV = {"SYCL_CACHE_PERSISTENT": "1", "UR_L0_ENABLE_RELAXED_ALLOCATION_LIMITS": "1", "STRATA_VERIFY_DEVICE_PLAN": "1",
-            "STRATA_VERIFY_NO_HOST": "1", "STRATA_STAGER_THREADS": "8", "STRATA_NO_MULTI_GR": "1"}
+            "STRATA_VERIFY_NO_HOST": "1", "STRATA_STAGER_THREADS": "8", "STRATA_NO_MULTI_GR": "1",
+            "STRATA_ONE_TOKEN_COMMIT": "0", "STRATA_GDN_SG16": "0"}
 
 #: what each preparation step writes (GB), for the room check: GSQ-RCO-IQ3_XXS's measured sizes (qwen4_family.GGUF_QUANTS); the trunk
 #: view of another file is about the size of its shard 1.

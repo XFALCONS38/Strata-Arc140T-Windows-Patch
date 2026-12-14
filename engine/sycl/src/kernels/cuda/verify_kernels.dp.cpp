@@ -526,6 +526,204 @@ runtimes. You may need to adjust the code.
     }
 }
 
+// Xe-LPG+ (Arc 130T / 140T, Arrow Lake-H): gdn_step_norm_multi_kernel with 16-lane sub-groups.  Each work-item keeps its
+// 32 state rows (RPG) in registers; at SIMD32 on an 8-wide EU that is 4 GRF per float, the 32 rows alone the whole
+// 128-GRF file.  At SIMD16 the rows take 64 GRF.  The per-column arithmetic is the original's, operand for operand; only the output norm's warp sum is rebuilt in
+// the same order (above).  Its barriers fence local memory only: inside the token loop the work-items exchange
+// data through SLM alone (sk, sq, red_kv, red_o, sqs, wsum); a global fence on an integrated GPU orders the coherent
+// system memory too, at every barrier, 3 per token.  Opt-in (STRATA_GDN_SG16=1): its outputs differ from the
+// 32-lane kernel's in the last bits (gdn_parity: 231 of 16384 y words at T=8, the state bitwise), and on an Arc 140T it
+// measured no faster in a decode window (46 ms either way: that stage's cost was the one-token self-commit, see
+// engine/sycl/windows/igpu_qwen4.py STRATA_ONE_TOKEN_COMMIT).
+template <bool ALL_OUT>
+/*
+DPCT1110: The total declared local variable size in device function
+gdn_step_norm_multi_kernel exceeds 128 bytes and may cause high register
+pressure. Consult with your hardware vendor to find the total register size
+available and adjust the code, or use smaller sub-group size to avoid high
+register pressure.
+*/
+__dpct_inline__ void gdn_step_norm_multi_sg16_kernel(
+    float *__restrict__ state, const float *__restrict__ hbuf, int C,
+    const float *__restrict__ gate, const float *__restrict__ beta,
+    const float *__restrict__ z, const float *__restrict__ gamma, float eps,
+    float *__restrict__ y, int h_k, int h_v, int T,
+    const int32_t *__restrict__ n_keep, int t_out_begin,
+    GdnGroups grp = {}) {
+    constexpr bool Q = false, QK_REG = false;
+    auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
+    if (grp.n > 0) {   // group get_group(1) - its slot's state and its rows of the window's buffers
+        const int gi = item_ct1.get_group(1), f = grp.first[gi];
+        state = grp.state[gi];
+        hbuf += (size_t)f * C;
+        gate += (size_t)f * h_v;
+        beta += (size_t)f * h_v;
+        z += (size_t)f * S * h_v;
+        y += (size_t)f * S * h_v;
+        T = grp.ntok[gi];
+        n_keep = grp.keep[gi];
+    }
+auto &sk = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[2][S]>(
+    sycl::ext::oneapi::this_work_item::get_work_group<3>());
+    auto &sq =
+        *sycl::ext::oneapi::group_local_memory_for_overwrite<float[2][S]>(
+            sycl::ext::oneapi::this_work_item::get_work_group<3>());
+    auto &red_kv =
+        *sycl::ext::oneapi::group_local_memory_for_overwrite<float[RG][S]>(
+            sycl::ext::oneapi::this_work_item::get_work_group<3>());
+    auto &red_o =
+        *sycl::ext::oneapi::group_local_memory_for_overwrite<float[RG][S]>(
+            sycl::ext::oneapi::this_work_item::get_work_group<3>());
+    auto &wsum =
+        *sycl::ext::oneapi::group_local_memory_for_overwrite<float[S / 32]>(
+            sycl::ext::oneapi::this_work_item::get_work_group<3>());
+    auto &sqs = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[S]>(
+        sycl::ext::oneapi::this_work_item::get_work_group<3>());
+    const int head = item_ct1.get_group(2);
+    const int col = item_ct1.get_local_id(2);
+    const int rg = item_ct1.get_local_id(1);
+    const int qh = head % h_k;
+    const int qk = S * h_k;             // q at [0, qk), k at [qk, 2qk), v at [2qk, ...)
+    const int value_dim = S * h_v;
+    const int n = ALL_OUT ? T : (n_keep ? *n_keep : T);
+    if (!QK_REG && n > 0) {
+        if (rg == 0) sk[0][col] = hbuf[qk + qh * S + col];
+        else if (rg == 1 && (ALL_OUT || 0 >= t_out_begin)) sq[0][col] = hbuf[qh * S + col];
+    }
+    const float gam = (rg == 0) ? gamma[col] : 0.0f;
+    float s[RPG];
+    float* base = state + ((size_t) (rg * RPG) * h_v + head) * S + col;
+    const size_t row_stride = (size_t) h_v * S;
+#pragma unroll
+    /*
+    DPCT1098: The '*' expression is used instead of the __ldg call. These
+    two expressions do not provide the exact same functionality. Check the
+    generated code for potential precision and/or performance issues.
+    */
+    for (int r = 0; r < RPG; ++r) s[r] = ALL_OUT ? base[r * row_stride]
+                                                 : base[r * row_stride];
+    for (int t = 0; t < n; ++t) {
+        const int cur = t & 1, nxt = (t + 1) & 1;
+        const float* ht = hbuf + (size_t) t * C;
+        const bool need_out = ALL_OUT || (t >= t_out_begin);
+        /*
+        DPCT1118: SYCL group functions and algorithms must be encountered in
+        converged control flow. You may need to adjust the code.
+        */
+        /*
+        DPCT1065: Consider replacing sycl::nd_item::barrier() with
+        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
+        better performance if there is no access to global memory.
+        */
+        item_ct1.barrier(sycl::access::fence_space::local_space);
+        float k_own = 0.0f, q_own = 0.0f;
+        auto sg = item_ct1.get_sub_group();
+        if constexpr (QK_REG) {
+            const int i = rg * RPG + sg.get_local_linear_id();
+            k_own = ht[qk + qh * S + i];
+            if (need_out) q_own = ht[qh * S + i];
+        }
+        if (!QK_REG && t + 1 < n) {
+            const float* ht_next = ht + C;
+            const bool need_next = ALL_OUT || (t + 1 >= t_out_begin);
+            if (rg == 0) sk[nxt][col] = ht_next[qk + qh * S + col];
+            else if (rg == 1 && need_next) sq[nxt][col] = ht_next[qh * S + col];
+        }
+        const float g = sycl::native::exp(gate[(size_t)t * h_v + head]);
+        float kv = 0.0f;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r)
+            kv = sycl::fma(s[r], QK_REG ? sycl::select_from_group(sg, k_own, r) : sk[cur][rg * RPG + r], kv);
+        red_kv[rg][col] = kv;
+        /*
+        DPCT1118: SYCL group functions and algorithms must be encountered in
+        converged control flow. You may need to adjust the code.
+        */
+        /*
+        DPCT1065: Consider replacing sycl::nd_item::barrier() with
+        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
+        better performance if there is no access to global memory.
+        */
+        item_ct1.barrier(sycl::access::fence_space::local_space);
+        const float kv_col = red_kv[0][col] + red_kv[1][col] + red_kv[2][col] + red_kv[3][col];
+        const float delta = (ht[2 * qk + head * S + col] - g * kv_col) * beta[(size_t) t * h_v + head];
+        if (!need_out) {
+#pragma unroll
+            for (int r = 0; r < RPG; ++r)
+                s[r] = sycl::fma((float)g, s[r],
+                                (QK_REG ? sycl::select_from_group(sg, k_own, r) : sk[cur][rg * RPG + r]) * delta);
+            continue;
+        }
+        float o = 0.0f;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) {
+            s[r] = sycl::fma((float)g, s[r],
+                            (QK_REG ? sycl::select_from_group(sg, k_own, r) : sk[cur][rg * RPG + r]) * delta);
+            o = sycl::fma(s[r], QK_REG ? sycl::select_from_group(sg, q_own, r) : sq[cur][rg * RPG + r], o);
+        }
+        red_o[rg][col] = o;
+        /*
+        DPCT1118: SYCL group functions and algorithms must be encountered in
+        converged control flow. You may need to adjust the code.
+        */
+        /*
+        DPCT1065: Consider replacing sycl::nd_item::barrier() with
+        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
+        better performance if there is no access to global memory.
+        */
+        item_ct1.barrier(sycl::access::fence_space::local_space);
+        float oc = 0.0f, sq_part = 0.0f;
+        if (rg == 0) {
+            oc = (red_o[0][col] + red_o[1][col] + red_o[2][col] +
+                  red_o[3][col]) *
+                 sycl::rsqrt((float)S);
+            sq_part = oc * oc;
+        }
+        // every thread takes the shuffles, as the single-token kernel does: inside the `rg == 0` branch hipcc on
+        // gfx1151 gave another rounding for 3% of the outputs (gdn_parity section 5 on Aurora)
+        /*
+DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature
+masked sub_group function which may not be supported by all compilers or
+runtimes. You may need to adjust the code.
+*/
+        // SG16 (Xe-LPG+): the 32-lane butterfly's tree, step for step.  Its first step adds lane j and lane j^16 (columns
+        // 32w+j and 32w+j+16 of the same warp); a 16-lane sub-group cannot reach lane j^16, so that step goes through
+        // SLM, then the same xor steps 8, 4, 2, 1 run inside the sub-group (columns 32w..32w+15).  Same operands, same
+        // order: the same bits as gdn_step_norm_multi_kernel (gdn_parity: STRATA_GDN_SG16=1 against =0).
+        if (rg == 0) sqs[col] = sq_part;
+        item_ct1.barrier(sycl::access::fence_space::local_space);
+        float b = (rg == 0 && (col & 31) < 16) ? sqs[col] + sqs[col + 16] : 0.0f;
+        {
+            auto sg16 = item_ct1.get_sub_group();
+#pragma unroll
+            for (int o2 = 8; o2 > 0; o2 >>= 1) b += sycl::permute_group_by_xor(sg16, b, o2);
+        }
+        if (rg == 0 && (col & 31) == 0) wsum[col >> 5] = b;
+        /*
+        DPCT1118: SYCL group functions and algorithms must be encountered in
+        converged control flow. You may need to adjust the code.
+        */
+        /*
+        DPCT1065: Consider replacing sycl::nd_item::barrier() with
+        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
+        better performance if there is no access to global memory.
+        */
+        item_ct1.barrier(sycl::access::fence_space::local_space);
+        if (rg == 0) {
+            const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
+            const float scale = sycl::rsqrt(ss / (float)S + eps);
+            const float zz = z[(size_t) t * value_dim + head * S + col];
+            const float yv =
+                oc * scale * gam * (1.0f / (1.0f + sycl::native::exp(-zz)));
+            y[(size_t) t * value_dim + head * S + col] = yv;
+        }
+    }
+    if (!ALL_OUT && n_keep != nullptr && n > 0) {
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) base[r * row_stride] = s[r];
+    }
+}
+
 // S25 (STRATA_GDN_SPLIT=1): the same recurrence with each head's 128 state columns over 4 blocks of 32 columns
 // (128 threads: the same (column, row group) threads, each with the same 32 state rows), so 4x the blocks of
 // gdn_step_norm_multi_kernel - which ran one 512-thread block per head (32 blocks) and read the 2 MB state of a layer
@@ -2180,6 +2378,16 @@ void gdn_commit_state_multi(float* state, const float* h, int C, const float* ga
 void gdn_step_norm_qkreg(float* state, const float* h, int conv_channels, const float* gate, const float* beta,
                          const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok,
                          const int32_t* n_keep, void* stream, int t_out_begin, void* xq_out);
+// STRATA_GDN_SG16: 1 = the 16-lane GDN decode kernel, 0 = the 32-lane one; unset = 16 lanes on the Arc 130T / 140T only
+static bool gdn_sg16_on(void* stream) {
+    static const bool on = [stream] {
+        const char* v = std::getenv("STRATA_GDN_SG16");
+        (void) stream;
+        return v != nullptr && v[0] == '1';
+    }();
+    return on;
+}
+
 void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const float* gate, const float* beta,
                          const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok,
                          const int32_t* n_keep, void* stream, int t_out_begin, void* xq_out) {
@@ -2364,6 +2572,27 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
     }
     const dpct::dim3 g1((unsigned)h_v), b1(S, RG);
     const bool all_out = n_keep == nullptr && t_out_begin <= 0;
+    if (!xq && gdn_sg16_on(stream)) {
+        auto exp_props = sycl::ext::oneapi::experimental::properties{};
+        if (all_out)
+            strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)
+                ->template parallel_for<dpct_kernel_name<class gdn_step_norm_multi_sg16_kernel_a1, dpct_kernel_scalar<true>>>(
+                    sycl::nd_range<3>(g1 * b1, b1), exp_props,
+                    [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(16)]] {
+                        gdn_step_norm_multi_sg16_kernel<true>(state, h, conv_channels, gate, beta, z, gamma, eps, y,
+                                                              h_k, h_v, n_tok, nullptr, 0);
+                    });
+        else
+            strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)
+                ->template parallel_for<dpct_kernel_name<class gdn_step_norm_multi_sg16_kernel_a1, dpct_kernel_scalar<false>>>(
+                    sycl::nd_range<3>(g1 * b1, b1), exp_props,
+                    [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(16)]] {
+                        gdn_step_norm_multi_sg16_kernel<false>(state, h, conv_channels, gate, beta, z, gamma, eps, y,
+                                                               h_k, h_v, n_tok, n_keep, t_out_begin);
+                    });
+        check("gdn_step_norm_multi (sg16)");
+        return;
+    }
     if (xq && t_out_begin < n_tok) {
         /*
         DPCT1049: The work-group size passed to the SYCL kernel may exceed

@@ -122,6 +122,8 @@ class Config(unittest.TestCase):
         self.assertEqual(c["env"]["UR_L0_ENABLE_RELAXED_ALLOCATION_LIMITS"], "1")
         self.assertEqual(c["env"]["SYCL_CACHE_PERSISTENT"], "1")
         self.assertEqual(c["env"]["STRATA_VERIFY_NO_HOST"], "1")
+        self.assertEqual(c["env"]["STRATA_ONE_TOKEN_COMMIT"], "0")   # the 140T's slow self-committing GDN step
+        self.assertEqual(c["env"]["STRATA_GDN_SG16"], "0")
         self.assertEqual(c["env"]["STRATA_STAGER_THREADS"], "12", "a setting given wins")
         self.assertEqual(c["lib_dirs"], [str(self.oneapi / "compiler" / "latest" / "bin")])
         c2 = IG.run_config(self.tmp / "strata.exe", self.s1, self.s2, self.work, oneapi=None, port=8085, mtp=True)
