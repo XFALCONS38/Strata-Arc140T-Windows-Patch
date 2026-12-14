@@ -17,6 +17,13 @@
 #include "strata/workload_trace.hpp"
 #if defined(_WIN32)
 #include <intrin.h>
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>   // igpu-exp: STRATA_EXP_SLEEP_WAIT's high-resolution timer
 #endif
 
 #include "strata/core/native_head.hpp"
@@ -1900,7 +1907,15 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                         const char* v = std::getenv("STRATA_EXP_EXPERT_REPEAT");
                         return v && *v ? std::max(0, std::atoi(v)) : 1;
                     }();
-                    for (int rep = 0; rep < exp_rep; ++rep)
+                    // STRATA_EXP_EXPERT_LAYERS=a-b: the repeat applies to layers a..b only (default: every layer)
+                    static const std::pair<int64_t, int64_t> exp_rng = [] {
+                        const char* v = std::getenv("STRATA_EXP_EXPERT_LAYERS");
+                        long long a = 0, b = 1 << 30;
+                        if (v && *v) std::sscanf(v, "%lld-%lld", &a, &b);
+                        return std::make_pair((int64_t) a, (int64_t) b);
+                    }();
+                    const int reps = (l >= exp_rng.first && l <= exp_rng.second) ? exp_rep : 1;
+                    for (int rep = 0; rep < reps; ++rep)
                         native_expert_grouped(L, gp, gs, gn, p_dst, p_tok, cap, cap,
                                               nat_xq_ + (size_t) tb * (N / 32) * 36, hit_scratch_, dst_buf, cs, gy);
                 }
@@ -2127,9 +2142,36 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
 // exception and drops the device, which made a pipelined-window failure on a layer split impossible to place:
 // the same text came from either card and from any of the four verifiers.  These helpers say which, and
 // diagnose Level Zero UR_RESULT_ERROR_DEVICE_LOST (#6445) cleanly instead of unwinding into std::terminate.
+// STRATA_EXP_SLEEP_WAIT=US (igpu-exp, a measurement): before a queue wait, sleep in US-microsecond steps until the
+// queue is idle instead of spinning in the runtime's wait.  On a laptop the CPU and the integrated GPU share one
+// power limit: a core spinning at full clock for the whole decode is power the GPU does not get.
+static void exp_sleep_until_idle(sycl::queue* cs) {
+    static const int us = [] { const char* v = std::getenv("STRATA_EXP_SLEEP_WAIT"); return v && *v ? std::atoi(v) : 0; }();
+    if (us <= 0) return;
+#if defined(_WIN32)
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+    static HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    while (!cs->ext_oneapi_empty()) {
+        if (timer != nullptr) {
+            LARGE_INTEGER due;
+            due.QuadPart = -(LONGLONG) us * 10;   // relative, 100 ns units
+            SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE);
+            WaitForSingleObject(timer, INFINITE);
+        } else {
+            std::this_thread::sleep_for(std::chrono::microseconds(us));
+        }
+    }
+#else
+    while (!cs->ext_oneapi_empty()) std::this_thread::sleep_for(std::chrono::microseconds(us));
+#endif
+}
+
 static dpct::err0 queue_wait_diag(sycl::queue *cs, int dev, const char *what, std::string *detail = nullptr) {
     if (cs == nullptr) return dpct::default_error;
     try {
+        exp_sleep_until_idle(cs);
         cs->wait();
         return dpct::success;
     } catch (std::exception const &e) {
