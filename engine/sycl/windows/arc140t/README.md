@@ -19,6 +19,7 @@ patch is based on against this branch) shows every changed line.
 
 | Path | What it is |
 | --- | --- |
+| `INSTALL.md` | Step-by-step install and run: downloads, folders, the ready-made engine from **Releases**, troubleshooting |
 | `launcher/` | `Start-Strata.bat` / `Start-Strata.ps1` and `settings.ini`: builds the engine run config from the settings and starts the server |
 | `bench/bench_helpers.py` | Sends fixed prompts to a running server (greedy decoding) and records timings and a hash of the output text |
 | `bench/run_case.ps1` | Starts a private server on port 8097 with extra engine flags, runs a suite, stops the server |
@@ -40,6 +41,8 @@ Expert formats in this model file: layers 0-23 gate/up IQ3_XXS, down IQ3_S; laye
 Shapes: hidden size 2048, expert size 512, 256 experts per layer, 8 active per token.
 
 ## Setup
+
+To install and run it, follow [INSTALL.md](INSTALL.md). This section is the technical summary of the same steps.
 
 The Arc 130T / 140T of a Core Ultra 200H processor is Xe-LPG+: the only Xe-LPG GPU with XMX units, and they are Alchemist's
 (8-lane sub-groups, `joint_matrix` 8x8x16). Commit 6670762b3 makes the engine treat it as an Alchemist card (`intel_gpu_gen` in
