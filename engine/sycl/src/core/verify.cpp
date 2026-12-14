@@ -227,6 +227,10 @@ const bool g_trace = env_on("STRATA_VERIFY_TRACE");
 // STRATA_VERIFY_STEPPED=1 (opt-in, Arc A-series): see Verifier::step_hook_.  STRATA_VERIFY_PIPE=0 serves without the
 // helper thread (serial segments) for A/B runs.
 const bool g_stepped = env_on("STRATA_VERIFY_STEPPED");
+// igpu-exp: STRATA_EXP_PLE_PRELAUNCH=1 - the all-resident window's PLE rows are gathered and flag 1 raised BEFORE the
+// graph launches (as STRATA_VERIFY_STEPPED does), and the single-window graph records no wait on the flag.  So no kernel
+// of the decode window spins on host memory; with STRATA_EXP_HOST_CACHED_DATA=1 none reads uncached memory at all.
+const bool g_exp_ple_pre = env_on("STRATA_EXP_PLE_PRELAUNCH");
 
 // STRATA_PIPE_HELPER_SIBLING=1 (opt-in, stepped mode): the host thread is pinned to one logical CPU and a std::thread
 // inherits that mask, so the pipelined serve's pool helper and the main thread's flag-A wait share one CPU and the
@@ -352,7 +356,11 @@ bool window_host_uncached() {
     return v;
 }
 
-bool mapped(size_t bytes, void **h, void **d) try {
+// igpu-exp: STRATA_EXP_HOST_CACHED_DATA=1 keeps only the polled flag words (polled_flag: seq, flag, flagA, flagB - the
+// plan-error and wait-record words are written by kernels and read by the host after the sync) in uncached host memory; the
+// window's data buffers - written by the host before the graph launch or read by it after the sync - go to ordinary
+// cached host USM.  (STRATA_HOST_UNCACHED=0, every buffer cached, lets a GPU spin on the PLE flag read a stale line.)
+bool mapped(size_t bytes, void **h, void **d, bool polled_flag = false) try {
     /*
     DPCT1048: The original value cudaHostAllocMapped is not meaningful in the
     migrated code and was removed or replaced with 0. You may need to check the
@@ -360,7 +368,8 @@ bool mapped(size_t bytes, void **h, void **d) try {
     */
     // polled by the window's kernels: uncached host memory (sycl_queue.hpp); a buffer only read or written between
     // kernels (the stepped window's payload) is ordinary host USM
-    if (DPCT_CHECK_ERROR(*h = window_host_uncached() ? strata::host_malloc_polled(bytes, dpct::get_in_order_queue())
+    static const bool cached_data = env_on("STRATA_EXP_HOST_CACHED_DATA");
+    if (DPCT_CHECK_ERROR(*h = (window_host_uncached() && (polled_flag || !cached_data)) ? strata::host_malloc_polled(bytes, dpct::get_in_order_queue())
                                      : sycl::malloc_host(bytes, dpct::get_in_order_queue())) !=
         0 || *h == nullptr) return false;
     std::memset(*h, 0, bytes);
@@ -734,10 +743,10 @@ bool Verifier::init(const WeightTable &wt, const ModelGeometry &g,
               mapped(T * N * 4, (void**) &h_x_, (void**) &m_x_) &&
               mapped(T * K * 4, (void**) &h_ids_, (void**) &m_ids_) &&
               mapped(T * K * 4, (void**) &h_w_, (void**) &m_w_) &&
-              mapped(64, (void**) &h_seq_, (void**) &m_seq_) &&
-              mapped(64, (void**) &h_flag_, (void**) &m_flag_) &&
-              mapped(64, (void**) &h_flagA_, (void**) &m_flagA_) &&
-              mapped(64, (void**) &h_flagB_, (void**) &m_flagB_) &&
+              mapped(64, (void**) &h_seq_, (void**) &m_seq_, true) &&
+              mapped(64, (void**) &h_flag_, (void**) &m_flag_, true) &&
+              mapped(64, (void**) &h_flagA_, (void**) &m_flagA_, true) &&
+              mapped(64, (void**) &h_flagB_, (void**) &m_flagB_, true) &&
               mapped(64, (void**) &h_plan_err_, (void**) &m_plan_err_) &&
               mapped(64, (void**) &h_wrec_, (void**) &m_wrec_) &&
               mapped(T * K * N * 4, (void**) &h_ymiss_, (void**) &m_ymiss_);
@@ -1212,7 +1221,7 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
         bool pending = l > 0 && !cvec().covers(l - 1);
         if (l == 1 && ple_on) {
             if (grp == 0) {
-                if (ar_on()) wait_flag_ge(m_flag_, 1, cs, m_wrec_, kWaitFirst);
+                if (ar_on() && !(g_exp_ple_pre && !batch_rec_)) wait_flag_ge(m_flag_, 1, cs, m_wrec_, kWaitFirst);
                 copy_from_mapped(ple_, m_ple_, (int64_t) T * N, cs);
             }
             float* normalized = (float*) ((uint8_t*) ss.ple.scratch + ple_block_scratch_bytes());
@@ -2917,7 +2926,7 @@ bool Verifier::run(int T, const int32_t *tokens, int64_t pos0, PoolMultiFn pool,
     // queue boundaries between them (no mid-kernel host signalling); the all-resident graph gets its one flag (the PLE
     // rows are in place) before launch.
     const bool stepped_run = g_stepped && !ar_on() && !verify_eager_on() && !seg_[T].empty();
-    const bool stepped_ar = g_stepped && ar_on() && !(g_test_stall > 0 && windows + 1 == g_test_stall);
+    const bool stepped_ar = (g_stepped || g_exp_ple_pre) && ar_on() && !(g_test_stall > 0 && windows + 1 == g_test_stall);
     if (stepped_ar) {
         if (do_ple) {
             const Clock::time_point tp = Clock::now();
@@ -4701,6 +4710,17 @@ bool Verifier::pl_launch(int T, const int32_t *tokens, int64_t pos0,
         staged = pl_prev_[0] == ss.ple_prev[0] && pl_prev_[1] == ss.ple_prev[1];
     pl_prestaged_ = false;
     if (!staged) pl_stage(T, tokens, pos0, ss.ple_prev);
+    if (g_exp_ple_pre && all_resident_) {   // igpu-exp: the PLE rows and flag 1 before the launch (see g_exp_ple_pre)
+        if (fl_ple_) {
+            const Clock::time_point tp = Clock::now();
+            if (!ss.ple.table->gather_batch(pl_ple_rows_.data(), (size_t) T, h_ple_, err)) return false;
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            _mm_sfence();
+            ms_host += ms_since(tp);
+        }
+        *(volatile uint32_t*) h_flag_ = 1;
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+    }
     const int G = groups_[T] > 0 ? groups_[T] : 1;
     fl_T_ = T;
     fl_k_ = 0;
@@ -4770,7 +4790,7 @@ int Verifier::service(PoolMultiFn pool, void *user, std::string &err) try {
         return true;
     };
     if (all_resident_) {   // the zero-doorbell graph never rings: it waits only for flag 1 (stage 0's PLE rows)
-        if (!gather_ple()) return -1;
+        if (!g_exp_ple_pre && !gather_ple()) return -1;   // igpu-exp: already gathered before the launch
         *(volatile uint32_t*) h_flag_ = 1;
         fl_k_ = fl_total_;
         progress_tick();

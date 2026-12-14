@@ -761,8 +761,12 @@ bool SessionLoopScratch::init(size_t parts_bytes_in, std::string &err) try {
     the migrated code and was removed or replaced with 0. You may need to check
     the migrated code.
     */
-    if (DPCT_CHECK_ERROR(y_miss = (float *)strata::host_malloc_polled(
-                             parts_bytes, dpct::get_in_order_queue())) != 0 || y_miss == nullptr) {
+    // igpu-exp: STRATA_EXP_HOST_CACHED_DATA=1 - the pool's staging in ordinary cached host USM (the handoff kernel reads it
+    // after the host wrote it; nothing spins on it)
+    static const bool exp_cached = [] { const char* v = std::getenv("STRATA_EXP_HOST_CACHED_DATA"); return v && v[0] == '1'; }();
+    if (DPCT_CHECK_ERROR(y_miss = (float *)(exp_cached ? sycl::malloc_host(parts_bytes, dpct::get_in_order_queue())
+                                                       : strata::host_malloc_polled(
+                             parts_bytes, dpct::get_in_order_queue()))) != 0 || y_miss == nullptr) {
         err = "SessionLoopScratch: cudaHostAlloc for the pool's staging failed";
         return false;
     }
@@ -1236,7 +1240,9 @@ bool session_capture_token(const WeightTable &tables, const ModelGeometry &g,
         return false;
     }
     if (tg.wrec == nullptr) {
-        tg.wrec = (uint32_t*) strata::host_malloc_polled(64, dpct::get_in_order_queue());
+        static const bool exp_cached_wrec = [] { const char* v = std::getenv("STRATA_EXP_HOST_CACHED_DATA"); return v && v[0] == '1'; }();
+        tg.wrec = (uint32_t*) (exp_cached_wrec ? sycl::malloc_host(64, dpct::get_in_order_queue())
+                                               : strata::host_malloc_polled(64, dpct::get_in_order_queue()));   // igpu-exp: read after the sync
         if (tg.wrec == nullptr) { err = "session_capture_token: the wait record could not be allocated"; return false; }
         wait_record_arm(tg.wrec, 0);
     }
