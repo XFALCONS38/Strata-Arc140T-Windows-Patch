@@ -886,6 +886,175 @@ void qwen4_bench(dpct::queue_ptr s, std::mt19937& rng, int nl) {
     dpct::destroy_event(e1);
 }
 
+// ------------------------------------------------------------------------------------------------ --qwen4fused [NL]
+// STRATA_EXP_FUSED's one-launch expert call against the default three launches: bitwise on every output row the call
+// writes (the same inputs, the output buffer pre-filled with the same NaN pattern), then us per layer in a graph of NL
+// layers, each its own experts, for this model's three (gate/up, down) pairs at 1, 2 and 4 tokens.
+void qwen4_fused(dpct::queue_ptr s, std::mt19937& rng, int nl) {
+    const int pairs[][2] = {{18, 21}, {23, 12}, {21, 23}};
+    std::vector<int> w1(8, 1), w2 = {2, 2, 2, 2, 2, 2, 1, 1, 1, 1}, w4(16, 1);
+    w4.insert(w4.end(), 8, 2);
+    const struct { const char* what; int T; const std::vector<int>* sizes; } shapes[] = {
+        {"1 token, 8 groups", 1, &w1}, {"2 tokens, 10 groups", 2, &w2}, {"4 tokens, 24 groups", 4, &w4}};
+    std::printf("\n--qwen4fused: bitwise check and us per layer (%d layers, median of 7), default 3 launches vs fused 1\n", nl);
+    bool all_ok = true;
+    for (const auto& pr : pairs) {
+        for (const auto& sh : shapes) {
+            Setup T(pr[0], pr[1], 2048, 512, sh.T, 8, 24, rng, s);
+            const int ng = T.plan_sizes(*sh.sizes, 0, rng);
+            const size_t out_n = (size_t) T.cap * 2048;
+            std::vector<float> ref(out_n), got(out_n);
+            auto run_once = [&](int fused, std::vector<float>& dst) {
+                k::native_expert_set_fused(fused);
+                s->memset(T.out, 0xff, out_n * sizeof(float)).wait();
+                k::native_expert_grouped(T.L, T.ptr, T.start, T.n, T.dst, T.tok, T.cap, T.cap, T.xq, T.scr, T.out, s, 0);
+                s->wait();
+                s->memcpy(dst.data(), T.out, out_n * sizeof(float)).wait();
+            };
+            run_once(0, ref);
+            run_once(1, got);
+            size_t bad = 0;
+            for (size_t i = 0; i < out_n; ++i)
+                if (std::memcmp(&ref[i], &got[i], 4) != 0) ++bad;
+            all_ok = all_ok && bad == 0;
+            // timing: nl layers, each its own copies of the groups' experts
+            uint8_t* arena = dalloc<uint8_t>(T.slot * (size_t) (nl * ng));
+            for (int j = 0; j < nl * ng; ++j)
+                s->memcpy(arena + (size_t) j * T.slot, T.blobs + T.slot * (j % T.n_blobs), T.L.bytes);
+            s->wait();
+            std::vector<unsigned long long*> lp;
+            for (int l = 0; l < nl; ++l) {
+                std::vector<unsigned long long> p;
+                for (int g = 0; g < ng; ++g) p.push_back((unsigned long long) (arena + (size_t) (l * ng + g) * T.slot));
+                unsigned long long* dp = dalloc<unsigned long long>(p.size());
+                s->memcpy(dp, p.data(), p.size() * 8).wait();
+                lp.push_back(dp);
+            }
+            double us_mode[2];
+            for (int fused = 0; fused < 2; ++fused) {
+                k::native_expert_set_fused(fused);
+                dpct::experimental::command_graph_ptr g;
+                dpct::experimental::begin_recording(s);
+                for (int l = 0; l < nl; ++l)
+                    k::native_expert_grouped(T.L, lp[l], T.start, T.n, T.dst, T.tok, T.cap, T.cap, T.xq, T.scr, T.out, s, 0);
+                dpct::experimental::end_recording(s, &g);
+                auto ge = g->finalize();
+                delete g;
+                std::vector<float> t;
+                for (int i = 0; i < 9; ++i) {
+                    const auto t0 = std::chrono::steady_clock::now();
+                    s->ext_oneapi_graph(ge);
+                    s->wait();
+                    const float us = std::chrono::duration<float, std::micro>(std::chrono::steady_clock::now() - t0).count() / (float) nl;
+                    if (i >= 2) t.push_back(us);
+                }
+                us_mode[fused] = median(t);
+            }
+            const double mb = (double) ng * (double) T.L.bytes / 1e6;
+            std::printf("  %2d/%2d %-20s %s (%zu differing floats)  default %7.1f us %5.1f GB/s | fused %7.1f us %5.1f GB/s | x%.2f\n",
+                        pr[0], pr[1], sh.what, bad == 0 ? "BITWISE SAME" : "DIFFERS", bad, us_mode[0], mb * 1e3 / us_mode[0],
+                        us_mode[1], mb * 1e3 / us_mode[1], us_mode[0] / us_mode[1]);
+            std::fflush(stdout);
+            for (auto* p : lp) sycl::free(p, dpct::get_in_order_queue());
+            sycl::free(arena, dpct::get_in_order_queue());
+        }
+    }
+    k::native_expert_set_fused(-1);
+    std::printf("  %s\n", all_ok ? "all bitwise the same" : "MISMATCH");
+}
+
+// ------------------------------------------------------------------------------------------------ --qwen4ctx [NL]
+// Why the expert call costs ~0.95 ms per layer inside the engine's decode graph but ~0.3-0.5 ms alone: the same call
+// in graphs that also hold the engine's kind of neighbours, per layer - a 31 MB dense read (the projections), a
+// kernel that touches host-mapped memory (the flag / plan kernels), 20 one-work-group kernels (the small steps).  The
+// call's cost in a setting = (graph with it - the same graph without it) / layers.  2-token window: 16 entries over
+// 10 experts, each layer its own experts.
+class Qwen4CtxDense;
+class Qwen4CtxHost;
+class Qwen4CtxTiny;
+void qwen4_ctx(dpct::queue_ptr s, std::mt19937& rng, int nl) {
+    std::vector<int> w2 = {2, 2, 2, 2, 2, 2, 1, 1, 1, 1};   // 16 entries, 10 groups
+    Setup T(18, 21, 2048, 512, 2, 8, 24, rng, s);
+    const int ng = T.plan_sizes(w2, 0, rng);
+    uint8_t* arena = dalloc<uint8_t>(T.slot * (size_t) (nl * ng));
+    for (int j = 0; j < nl * ng; ++j) s->memcpy(arena + (size_t) j * T.slot, T.blobs + T.slot * (j % T.n_blobs), T.L.bytes);
+    s->wait();
+    std::vector<unsigned long long*> lp;
+    for (int l = 0; l < nl; ++l) {
+        std::vector<unsigned long long> p;
+        for (int g = 0; g < ng; ++g) p.push_back((unsigned long long) (arena + (size_t) (l * ng + g) * T.slot));
+        unsigned long long* dp = dalloc<unsigned long long>(p.size());
+        s->memcpy(dp, p.data(), p.size() * 8).wait();
+        lp.push_back(dp);
+    }
+    const size_t dense_per = (size_t) 31 << 20, d16 = dense_per / 16;
+    sycl::uint4* dense = dalloc<sycl::uint4>(d16 * (size_t) nl);
+    s->memset(dense, 1, dense_per * (size_t) nl).wait();
+    uint32_t* sink = dalloc<uint32_t>(1024);
+    uint32_t* hostw = (uint32_t*) sycl::malloc_host(4096, dpct::get_in_order_queue());
+    std::memset(hostw, 0, 4096);
+    uint32_t* tiny = dalloc<uint32_t>(256);
+    auto dense_read = [&](int l) {
+        const sycl::uint4* a = dense + d16 * (size_t) l;
+        s->parallel_for<Qwen4CtxDense>(sycl::nd_range<1>(d16 / 16, 256), [=](sycl::nd_item<1> it) {
+            const size_t i0 = it.get_global_id(0) * 16;
+            uint32_t acc = 0;
+            #pragma unroll
+            for (int j = 0; j < 16; ++j) { const sycl::uint4 v = a[i0 + j]; acc ^= v.x() ^ v.y() ^ v.z() ^ v.w(); }
+            if (acc == 0x9e3779b9u) sink[it.get_local_id(0)] = acc;
+        });
+    };
+    auto host_touch = [&](int l) {   // one work-group reads and writes a word of host-mapped memory
+        s->parallel_for<Qwen4CtxHost>(sycl::nd_range<1>(32, 32), [=](sycl::nd_item<1> it) {
+            if (it.get_global_id(0) == 0) { const uint32_t v = hostw[l & 63]; hostw[(l & 63) + 64] = v + 1u; }
+        });
+    };
+    auto tiny20 = [&]() {
+        for (int k = 0; k < 20; ++k)
+            s->parallel_for<Qwen4CtxTiny>(sycl::nd_range<1>(256, 256), [=](sycl::nd_item<1> it) {
+                if (it.get_global_id(0) == 0) tiny[0] += 1u;
+            });
+    };
+    auto experts = [&](int l) {
+        k::native_expert_grouped(T.L, lp[l], T.start, T.n, T.dst, T.tok, T.cap, T.cap, T.xq, T.scr, T.out, s, 0);
+    };
+    struct V { const char* name; bool d, h, t, e; };
+    const V vs[] = {{"experts only", 0, 0, 0, 1},       {"dense only", 1, 0, 0, 0},          {"dense + experts", 1, 0, 0, 1},
+                    {"20 tiny only", 0, 0, 1, 0},       {"20 tiny + experts", 0, 0, 1, 1},   {"host only", 0, 1, 0, 0},
+                    {"host + experts", 0, 1, 0, 1},     {"all but experts", 1, 1, 1, 0},     {"all + experts", 1, 1, 1, 1}};
+    std::printf("\n--qwen4ctx: %d layers, 2-token window (16 entries / %d experts, %.2f MB), us per layer (median of 7)\n", nl,
+                ng, ng * (double) T.L.bytes / 1e6);
+    double res[9];
+    for (int vi = 0; vi < 9; ++vi) {
+        const V& v = vs[vi];
+        dpct::experimental::command_graph_ptr g;
+        dpct::experimental::begin_recording(s);
+        for (int l = 0; l < nl; ++l) {
+            if (v.d) dense_read(l);
+            if (v.h) host_touch(l);
+            if (v.t) tiny20();
+            if (v.e) experts(l);
+        }
+        dpct::experimental::end_recording(s, &g);
+        auto ge = g->finalize();
+        delete g;
+        std::vector<float> t;
+        for (int i = 0; i < 9; ++i) {
+            const auto t0 = std::chrono::steady_clock::now();
+            s->ext_oneapi_graph(ge);
+            s->wait();
+            const float us = std::chrono::duration<float, std::micro>(std::chrono::steady_clock::now() - t0).count() / (float) nl;
+            if (i >= 2) t.push_back(us);
+        }
+        res[vi] = median(t);
+        std::printf("  %-20s %9.1f us per layer\n", v.name, res[vi]);
+        std::fflush(stdout);
+    }
+    std::printf("  the expert call's cost per layer: alone %.1f | after a dense read %.1f | after 20 tiny %.1f | after host "
+                "touch %.1f | in all %.1f us\n", res[0], res[2] - res[1], res[4] - res[3], res[6] - res[5], res[8] - res[7]);
+    sycl::free(hostw, dpct::get_in_order_queue());
+}
+
 // ------------------------------------------------------------------------------------------------ --qwen4pool [GiB [NL]]
 // Why the engine's first read of a layer's experts is ~4x slower than --qwen4bench: the engine picks 8 experts a token
 // from a ~10 GB pool, a different set each token, while --qwen4bench reads the same 480 MB every launch.  Here the
@@ -1038,6 +1207,14 @@ int main(int argc, char** argv) {
     ck(DPCT_CHECK_ERROR(s = dpct::get_current_device().create_queue(true)),
        "stream");
     std::mt19937 rng(316);
+    if (argc > 1 && std::string(argv[1]) == "--qwen4fused") {   // the fused expert call: bitwise check + timings
+        qwen4_fused(s, rng, argc > 2 ? std::atoi(argv[2]) : 40);
+        return 0;
+    }
+    if (argc > 1 && std::string(argv[1]) == "--qwen4ctx") {   // timings only: the expert call among engine-like neighbours
+        qwen4_ctx(s, rng, argc > 2 ? std::atoi(argv[2]) : 40);
+        return 0;
+    }
     if (argc > 1 && std::string(argv[1]) == "--qwen4pool") {   // timings only: the experts in a large pool, four ways
         qwen4_pool(s, rng, argc > 2 ? std::atof(argv[2]) : 10.0, argc > 3 ? std::atoi(argv[3]) : 40);
         return 0;

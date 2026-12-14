@@ -1075,6 +1075,17 @@ const float* Verifier::final_R(int t) const { return R_ + (size_t) t * (size_t) 
 // so the CPU computes A's experts of layer l while the GPU runs B's mixer and router of layer l, and B's experts
 // while the GPU combines A and runs A's layer l+1.  B's mixer only needs A's mixer of the same layer (K/V, GDN
 // state), never A's experts, so nothing waits that did not wait before.  Every token's arithmetic is unchanged.
+// STRATA_EXP_LAYER_PROFILE=1 (igpu-exp, a measurement): per-layer sums of the expert stage (stamps 19 -> 20), of the
+// whole layer (0 -> 24) and of the expert groups the device plan made, over the profiled windows; printed by
+// expert_replay_report
+static double g_exp_layer_ns[512], g_tot_layer_ns[512], g_exp_layer_groups[512];
+static long long g_exp_layer_windows = 0;
+static int32_t* g_exp_groups_dev = nullptr;   // [layer]: the window's group count, written by a node after the call
+static bool exp_layer_profile_on() {
+    static const bool v = [] { const char* e = std::getenv("STRATA_EXP_LAYER_PROFILE"); return e && e[0] == '1'; }();
+    return v;
+}
+
 bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
     strata::kernels::B60MainActorScope b60_actor_scope;
     using namespace strata::kernels;
@@ -1927,6 +1938,12 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
         if (ar_on()) {
             stamp(l, 19, grp);
             grouped(p_ptr, p_start, p_counts, 0, parts_out);
+            if (exp_layer_profile_on() && prof_on_ && grp == 0 && l < 512) {   // igpu-exp: the plan's group count
+                if (g_exp_groups_dev == nullptr) g_exp_groups_dev = sycl::malloc_device<int32_t>(512, *cs);
+                int32_t* gd = g_exp_groups_dev + l;
+                const int32_t* pc = p_counts;
+                cs->single_task<class exp_layer_groups_copy_ar>([=]() { *gd = pc[0]; });
+            }
             static const bool ep_self = [] { const char* v = std::getenv("STRATA_EP_SELF"); return v && v[0] == '1'; }();
             if (ep_on() && ep_verify_) {   // the check: this card computed every row; compare the peer's with them
                 ep_wait(ep_ret0_ + (size_t) ring * 16, ep_ctr0_, ep_spin_, ep_err0_, ring, cs);
@@ -1947,6 +1964,12 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
             stamp(l, 19, grp);
             grouped(p_ptr, p_start, p_counts, 0, hit_out);
             stamp(l, 20, grp);
+            if (exp_layer_profile_on() && prof_on_ && grp == 0 && l < 512) {   // igpu-exp: the plan's group count
+                if (g_exp_groups_dev == nullptr) g_exp_groups_dev = sycl::malloc_device<int32_t>(512, *cs);
+                int32_t* gd = g_exp_groups_dev + l;
+                const int32_t* pc = p_counts;
+                cs->single_task<class exp_layer_groups_copy>([=]() { *gd = pc[0]; });
+            }
             // stepped mode: the plan copy + VRAM groups end a segment, so they run while the CPU computes its rows
             if (step_hook2_ && !step_hook2_(l, grp)) { if (err.empty()) err = "verify: stepped split failed"; return false; }
             if (device_plan_) { if (!lean) wait_flag_ge_or(m_flagB_, ring, skip_ + grp, cs, m_wrec_, kWaitDevicePlan); }
@@ -2209,20 +2232,15 @@ static void record_verify_sycl_exception(const char *what, int dev, const sycl::
     if (lost) err += std::string(" -- ") + strata::device_lost_hint();
 }
 
-// STRATA_EXP_LAYER_PROFILE=1 (igpu-exp, a measurement): per-layer sums of the expert stage (stamps 19 -> 20) and of the
-// whole layer (0 -> 24) over the profiled windows, printed by expert_replay_report
-static double g_exp_layer_ns[512], g_tot_layer_ns[512];
-static long long g_exp_layer_windows = 0;
-
 std::string Verifier::expert_replay_report() {
     std::string lp;
     if (env_on("STRATA_EXP_LAYER_PROFILE") && g_exp_layer_windows > 0 && g_ != nullptr) {
         char b[96];
-        std::snprintf(b, sizeof b, "per layer over %lld windows, ms experts/layer:", g_exp_layer_windows);
+        std::snprintf(b, sizeof b, "per layer over %lld windows, ms experts/layer/groups:", g_exp_layer_windows);
         lp = b;
         for (int64_t l = 0; l < g_->n_layers && l < 512; ++l) {
-            std::snprintf(b, sizeof b, " %lld:%.3f/%.3f", (long long) l, g_exp_layer_ns[l] / 1e6 / (double) g_exp_layer_windows,
-                          g_tot_layer_ns[l] / 1e6 / (double) g_exp_layer_windows);
+            std::snprintf(b, sizeof b, " %lld:%.3f/%.3f/%.1f", (long long) l, g_exp_layer_ns[l] / 1e6 / (double) g_exp_layer_windows,
+                          g_tot_layer_ns[l] / 1e6 / (double) g_exp_layer_windows, g_exp_layer_groups[l] / (double) g_exp_layer_windows);
             lp += b;
         }
     }
@@ -2796,6 +2814,11 @@ void Verifier::accumulate_profile(const unsigned long long* stamps) {
     if (le_ == L) prof_sum_[0][26] += gap(at(L, 1), at(L, 0));
     ++prof_windows_;
     ++g_exp_layer_windows;
+    if (g_exp_groups_dev != nullptr && L <= 512) {
+        int32_t h[512];
+        dpct::get_in_order_queue().memcpy(h, g_exp_groups_dev, (size_t) L * 4).wait();
+        for (int64_t l = 0; l < L; ++l) g_exp_layer_groups[l] += h[l];
+    }
 }
 
 bool Verifier::run(int T, const int32_t *tokens, int64_t pos0, PoolMultiFn pool,

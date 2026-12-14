@@ -160,6 +160,8 @@ bool native_expert_nib_variant_attr(int v, int gu_type, int* regs, int* local_by
 /// The bench only: the AMD kernel layout (STRATA_EXP_MODE values; -1 = the environment's) and the phase
 /// (0 all, 1 gate/up + SwiGLU + quantize, 2 down, 3 gate/up only).
 void native_expert_set_mode(int mode, int phase);
+/// igpu-exp: the one-launch fused expert call (STRATA_EXP_FUSED): 1 on, 0 off, -1 the environment
+void native_expert_set_fused(int on);
 
 /// APR (prism.hadamard): y = H_block (signs * x) per block of `block` values of each of `rows` rows of `width`
 /// (x == y allowed).  `signs`: a device vector of `width` signs, or nullptr (identity).  The same floats as the CPU's

@@ -54,6 +54,7 @@
 #include <type_traits>
 #include <map>
 #include <mutex>
+#include <unordered_map>
 #include <tuple>
 #include <cmath>
 
@@ -8558,6 +8559,214 @@ bool g_grouped_v1 = env_on("STRATA_GROUPED_V1");
 
 void native_grouped_set_v1(bool v1) { g_grouped_v1 = v1; }
 
+// ---------------------------------------------------------------- igpu-exp: STRATA_EXP_FUSED=1, one persistent launch
+// The grouped expert call as ONE launch instead of three (gate/up, SwiGLU + q8_1, down).  nwg resident work-groups of
+// 256 take tasks from a counter: every (group, gate/up block of 32 rows), then every (group, 8 down blocks of 16 rows).
+// The work-group that completes a group's last gate/up block runs that group's SwiGLU + q8_1 and raises its ready word;
+// a down task waits for its group's word only.  Tasks are taken in order, so a waited-for task is held by a running
+// work-group: no deadlock.  Every row is the same row_entries / row_dot_multi call with the same lane split (8 for
+// gate/up, 16 for down) as native_gu_kernel<TG, 8> / native_down_kernel<TD, 16> - the default kernels on this
+// geometry - and every q8_1 block the same q8_1_store over the same 32 lanes as swiglu_q8_1_entries_kernel: the output
+// is bitwise the default path's (native_grouped_parity --qwen4fused checks it).  Only the scheduling differs.
+namespace {
+constexpr int kFusedMaxGroups = 256;
+int g_exp_fused_force = -1;
+// STRATA_EXP_FUSED_DB=1|2|4|8: default down work-groups per down task (default 8); STRATA_EXP_FUSED_LIGHT=1: one work-item
+// publishes / observes each group's words with device-scope acq_rel / acquire atomics after a work-group barrier, instead of
+// every work-item fencing at device scope (the same writes, ordered through the barrier and the one atomic)
+int exp_fused_db() {
+    static const int v = [] { const char* e = std::getenv("STRATA_EXP_FUSED_DB"); const int n = e ? std::atoi(e) : 8;
+                              return n == 1 || n == 2 || n == 4 || n == 8 ? n : 8; }();
+    return v;
+}
+bool exp_fused_light() {
+    static const bool v = [] { const char* e = std::getenv("STRATA_EXP_FUSED_LIGHT"); return e && e[0] == '1'; }();
+    return v;
+}
+bool exp_fused_on() {
+    static const bool env = [] { const char* v = std::getenv("STRATA_EXP_FUSED"); return v && v[0] == '1'; }();
+    return g_exp_fused_force >= 0 ? g_exp_fused_force != 0 : env;
+}
+int exp_fused_wgs(dpct::queue_ptr q) {
+    static const int v = [q] {
+        const char* e = std::getenv("STRATA_EXP_FUSED_WGS");
+        if (e && std::atoi(e) > 0) return std::atoi(e);
+        const int cu = (int) q->get_device().get_info<sycl::info::device::max_compute_units>();
+        std::fprintf(stderr, "strata: STRATA_EXP_FUSED=1: one persistent expert launch, %d work-groups (%d compute units)\n",
+                     std::max(8, cu), cu);
+        return std::max(8, cu);
+    }();
+    return v;
+}
+int* exp_fused_counters(dpct::queue_ptr q) {   // [0] the task counter, [1 + g] gate/up blocks done, [1 + kMax + g] ready
+    static std::mutex mu;
+    static std::unordered_map<sycl::queue*, int*> bufs;
+    std::lock_guard<std::mutex> lk(mu);
+    auto it = bufs.find(q);
+    if (it != bufs.end()) return it->second;
+    // no initial memset: the first use may be inside a graph recording (no waits there), and every launch's own
+    // exp_fused_zero node clears the words before the persistent kernel reads them
+    int* p = sycl::malloc_device<int>(1 + 2 * kFusedMaxGroups, *q);
+    bufs[q] = p;
+    return p;
+}
+
+// swiglu_q8_1_entries_kernel's body for entries [e0, e1): 256 work-items, each sub-group of 32 one q8_1 block
+__dpct_inline__ void exp_fused_swiglu(const float* __restrict__ gate, const float* __restrict__ up, int e0, int e1,
+                                      int n_ff, block_q8_1* __restrict__ hq, int lid) {
+#pragma clang fp contract(off)
+    const long long hi = (long long) e1 * n_ff;
+    for (long long i = (long long) e0 * n_ff + lid; i < hi; i += 256) {
+        const float g = gate[i];
+        const float h = (g / (1.0f + sycl::native::exp(-g))) * up[i];
+        q8_1_store(h, hq, i);
+    }
+}
+
+template <int TG, int TD>
+__dpct_inline__ void exp_fused_kernel(sycl::nd_item<3> it, const unsigned long long* __restrict__ grp_ptr,
+                                      const int32_t* __restrict__ grp_start, const int32_t* __restrict__ n_groups,
+                                      const int32_t* __restrict__ ent_dst, const int32_t* __restrict__ ent_tok,
+                                      const block_q8_1* __restrict__ xq, NativeExpertLayout L, float* __restrict__ gate,
+                                      float* __restrict__ up, block_q8_1* __restrict__ hq, float* __restrict__ out,
+                                      int* __restrict__ ctr, int* s_word, int db, bool light) {
+    constexpr int LNG = 8, LND = 16;
+    using AR = sycl::atomic_ref<int, sycl::memory_order::relaxed, sycl::memory_scope::device,
+                                sycl::access::address_space::global_space>;
+    const int lid = (int) it.get_local_id(2);
+    const auto grp = it.get_group();
+    const int ng = *n_groups;
+    const int gu_blocks = (int) ((2 * L.n_ff + (256 / LNG) - 1) / (256 / LNG));
+    const int dn_blocks = (int) ((L.n_embd + (256 / LND) - 1) / (256 / LND));
+    const int dn_per_g = (dn_blocks + db - 1) / db;
+    const int n_gu = ng * gu_blocks, n_all = n_gu + ng * dn_per_g;
+    const bool has_tail = L.tail_off != 0;
+    for (;;) {
+        if (lid == 0) s_word[0] = AR(ctr[0]).fetch_add(1);
+        sycl::group_barrier(grp);
+        const int t = s_word[0];
+        sycl::group_barrier(grp);
+        if (t >= n_all) break;
+        if (t < n_gu) {   // ---- native_gu_kernel<TG, 8, false, false, true>'s block (bx, g)
+            const int g = t / gu_blocks, bx = t % gu_blocks;
+            const int rib = lid / LNG, sub = lid % LNG;
+            const int row = bx * (256 / LNG) + rib;
+            const int64_t ff = L.n_ff;
+            if (row < 2 * ff) {
+                const bool is_up = row >= ff;
+                const int r = is_up ? row - (int) ff : row;
+                const size_t off = (is_up ? L.up_off : 0) + (size_t) r * L.gu_row;
+                const int nb = (int) (L.n_embd / Fmt<TG>::qk), xb = (int) (L.n_embd / 32);
+                const uint8_t* blob = (const uint8_t*) grp_ptr[g];
+                const uint8_t* wr = blob + off;
+                const float sc = has_tail ? ((const float*) (blob + L.tail_off))[is_up ? 1 : 0] : 1.0f;
+                const int e0 = grp_start[g], e1 = grp_start[g + 1];
+                row_entries<TG, LNG, false, false, true>(wr, xq, xb, ent_tok, e0, e1, nb, sub, (is_up ? up : gate) + r,
+                                                         (size_t) ff, nullptr, has_tail, sc);
+            }
+            if (!light) sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::device);
+            sycl::group_barrier(grp);
+            if (lid == 0) s_word[0] = AR(ctr[1 + g]).fetch_add(1, sycl::memory_order::acq_rel) == gu_blocks - 1 ? 1 : 0;
+            sycl::group_barrier(grp);
+            const bool fin = s_word[0] == 1;
+            sycl::group_barrier(grp);
+            if (fin) {   // this group's gate/up rows are all written: its SwiGLU + q8_1, then its ready word
+                if (!light) sycl::atomic_fence(sycl::memory_order::acquire, sycl::memory_scope::device);
+                exp_fused_swiglu(gate, up, grp_start[g], grp_start[g + 1], (int) L.n_ff, hq, lid);
+                if (!light) sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::device);
+                sycl::group_barrier(grp);
+                if (lid == 0) AR(ctr[1 + kFusedMaxGroups + g]).store(1, sycl::memory_order::release);
+            }
+        } else {   // ---- native_down_kernel<TD, 16, true>'s blocks c*8 .. c*8+7 of group g
+            const int u = t - n_gu, g = u / dn_per_g, c = u % dn_per_g;
+            if (lid == 0)
+                while (AR(ctr[1 + kFusedMaxGroups + g]).load(sycl::memory_order::acquire) == 0) {}
+            sycl::group_barrier(grp);
+            if (!light) sycl::atomic_fence(sycl::memory_order::acquire, sycl::memory_scope::device);
+            const int rib = lid / LND, sub = lid % LND;
+            const int nb = (int) (L.n_ff / Fmt<TD>::qk), hb = (int) (L.n_ff / 32);
+            const uint8_t* blob = (const uint8_t*) grp_ptr[g];
+            const float sd = has_tail ? ((const float*) (blob + L.tail_off))[2] : 1.0f;
+            const int e0 = grp_start[g], e1 = grp_start[g + 1];
+            for (int j = 0; j < db; ++j) {
+                const int bx = c * db + j;
+                if (bx >= dn_blocks) break;
+                const int r = bx * (256 / LND) + rib;
+                if (r >= L.n_embd) continue;
+                const uint8_t* wr = blob + L.down_off + (size_t) r * L.d_row;
+                int e = e0;
+                if constexpr (kEntryMulti<TD, true> && TD != 16) {
+                    for (; e + 4 <= e1; e += 4) {
+                        const block_q8_1* xs[4] = {hq + (size_t) e * hb, hq + (size_t) (e + 1) * hb,
+                                                   hq + (size_t) (e + 2) * hb, hq + (size_t) (e + 3) * hb};
+                        float o[4];
+                        row_dot_multi<TD, LND, 4, false>(wr, xs, nb, sub, o);
+                        if (sub == 0)
+#pragma unroll
+                            for (int i = 0; i < 4; ++i) out[(size_t) ent_dst[e + i] * L.n_embd + r] = has_tail ? o[i] * sd : o[i];
+                    }
+                    if (e + 2 <= e1) {
+                        const block_q8_1* xs[2] = {hq + (size_t) e * hb, hq + (size_t) (e + 1) * hb};
+                        float o[2];
+                        row_dot_multi<TD, LND, 2, false>(wr, xs, nb, sub, o);
+                        if (sub == 0) {
+                            out[(size_t) ent_dst[e] * L.n_embd + r] = has_tail ? o[0] * sd : o[0];
+                            out[(size_t) ent_dst[e + 1] * L.n_embd + r] = has_tail ? o[1] * sd : o[1];
+                        }
+                        e += 2;
+                    }
+                }
+                for (; e < e1; ++e) {
+                    const float v = row_dot_lanes<TD, LND, false>(wr, hq + (size_t) e * hb, nb, sub);
+                    if (sub == 0) out[(size_t) ent_dst[e] * L.n_embd + r] = has_tail ? v * sd : v;
+                }
+            }
+        }
+    }
+}
+
+template <int TG, int TD>
+void launch_exp_fused(dpct::queue_ptr s, const unsigned long long* grp_ptr, const int32_t* grp_start,
+                      const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, const block_q8_1* X,
+                      const NativeExpertLayout& L, float* gate, float* up, block_q8_1* hq, float* out) {
+    int* ctr = exp_fused_counters(s);
+    const int nwg = exp_fused_wgs(s), db = exp_fused_db();
+    const bool light = exp_fused_light();
+    s->parallel_for<dpct_kernel_name<class exp_fused_zero, dpct_kernel_scalar<TG>, dpct_kernel_scalar<TD>>>(sycl::nd_range<1>(768, 256), [=](sycl::nd_item<1> it) {
+        const int i = (int) it.get_global_id(0);
+        if (i < 1 + 2 * kFusedMaxGroups) ctr[i] = 0;
+    });
+    s->submit([&](sycl::handler& h) {
+        sycl::local_accessor<int, 1> slm(sycl::range<1>(1), h);
+        h.parallel_for<dpct_kernel_name<class exp_fused, dpct_kernel_scalar<TG>, dpct_kernel_scalar<TD>>>(
+            sycl::nd_range<3>(sycl::range<3>(1, 1, (size_t) nwg * 256), sycl::range<3>(1, 1, 256)),
+            [=](sycl::nd_item<3> it) [[sycl::reqd_sub_group_size(32)]] {
+                exp_fused_kernel<TG, TD>(it, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, L, gate, up, hq, out, ctr,
+                                         &slm[0], db, light);
+            });
+    });
+}
+
+// the fused launch for this model's (gate/up, down) pairs on the default kernels' path; false: not taken
+bool exp_fused_dispatch(const NativeExpertLayout& L, dpct::queue_ptr s, const unsigned long long* grp_ptr,
+                        const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok,
+                        int64_t cap_groups, const block_q8_1* X, float* gate, float* up, block_q8_1* hq, float* out) {
+    if (!exp_fused_on() || g_grouped_v1 || g_old_kernels || g_split_multi || !g_kq_split || L.had_block != 0 ||
+        exp_mode() != 0 || g_exp_phase != 0 || gu_lanes() != 8 || down_lanes() != 16 || cap_groups > kFusedMaxGroups ||
+        iq_fast_on(L.gu_type) || iq_fast_on(L.d_type))
+        return false;
+#define STRATA_EXP_FUSED_PAIR(A, B) \
+    if (L.gu_type == A && L.d_type == B) { launch_exp_fused<A, B>(s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, L, gate, up, hq, out); return true; }
+    STRATA_EXP_FUSED_PAIR(18, 21)
+    STRATA_EXP_FUSED_PAIR(23, 12)
+    STRATA_EXP_FUSED_PAIR(21, 23)
+#undef STRATA_EXP_FUSED_PAIR
+    return false;
+}
+}  // namespace
+
+void native_expert_set_fused(int on) { g_exp_fused_force = on; }
+
 void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
                            const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
                            int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
@@ -8573,6 +8782,12 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     float* h = (float*) ((uint8_t*) scratch + 2 * fa);
     block_q8_1* hq = (block_q8_1*) ((uint8_t*) scratch + 3 * fa);
     const auto* X = (const block_q8_1*) x_q8_1;
+    // igpu-exp: STRATA_EXP_FUSED=1 - the three launches as one persistent launch (bitwise the same output)
+    if (grid_groups <= 0 &&
+        exp_fused_dispatch(L, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, X, gate, up, hq, out)) {
+        check("native_expert_grouped/fused");
+        return;
+    }
     // SYCL port: STRATA_EXPERT_V2 / STRATA_EXPERT_V2K (upstream's AMD-tuned S26 / S27 kernels) are not built here
     static const bool v2_note = [] {
         const char* a = std::getenv("STRATA_EXPERT_V2");
