@@ -2167,6 +2167,66 @@ static void record_verify_sycl_exception(const char *what, int dev, const sycl::
     if (lost) err += std::string(" -- ") + strata::device_lost_hint();
 }
 
+std::string Verifier::expert_replay_report() {
+    if (!env_on("STRATA_EXP_EXPERT_REPLAY") || g_ == nullptr || plan_ == nullptr || ss_ == nullptr) return std::string();
+    const auto& lay = strata::kernels::cpu::expert_layout();
+    if (!lay.native) return "expert replay: not a native pack";
+    const ModelGeometry& g = *g_;
+    const int64_t K = ss_->k;
+    const char* tv = std::getenv("STRATA_EXP_EXPERT_REPLAY_T");
+    const int64_t n = tv && *tv ? std::max(1, std::atoi(tv)) : 1;
+    const int64_t cap = n * K, capx = (int64_t) max_t_ * K;
+    const int64_t l = (le_ < 0 ? g.n_layers : le_) - 1;
+    const int32_t* pl = plan_;   // token group 0's plan: the last window's last layer
+    const int32_t* p_counts = pl;
+    const int32_t* p_start = pl + 4;
+    const int32_t* p_dst = p_start + capx + 1;
+    const int32_t* p_tok = p_dst + capx;
+    const int64_t ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
+    const unsigned long long* p_ptr = (const unsigned long long*) (pl + ptr_off);
+    const auto& f = lay.fmt[(size_t) l];
+    strata::kernels::NativeExpertLayout L = strata::kernels::native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
+    if (f.had_d) { L.had_block = f.had_block; L.d_signs = had_sh_; }
+    dpct::queue_ptr q = cs_;
+    q->wait();
+    int32_t groups = 0;
+    q->memcpy(&groups, p_counts, 4).wait();
+    const size_t fb = (size_t) 512 << 20;
+    uint8_t* flush = sycl::malloc_device<uint8_t>(fb, *q);
+    auto call = [&] {
+        strata::kernels::native_expert_grouped(L, p_ptr, p_start, p_counts, p_dst, p_tok, cap, cap, nat_xq_, hit_scratch_, hit_out_, q, 0);
+    };
+    using clk = std::chrono::steady_clock;
+    auto us = [](clk::time_point a) { return std::chrono::duration<double, std::micro>(clk::now() - a).count(); };
+    auto med = [](std::vector<double> v) { std::sort(v.begin(), v.end()); return v.empty() ? 0.0 : v[v.size() / 2]; };
+    std::vector<double> cold, empty, warm;
+    for (int i = 0; i < 12; ++i) {   // cold: 512 MiB written first, so neither cache holds the experts
+        if (flush) q->memset(flush, i, fb).wait();
+        const auto t0 = clk::now();
+        call();
+        q->wait();
+        cold.push_back(us(t0));
+        const auto t1 = clk::now();
+        q->single_task([=]() {});
+        q->wait();
+        empty.push_back(us(t1));
+    }
+    for (int r = 0; r < 9; ++r) {   // warm: 20 calls back to back
+        const auto t0 = clk::now();
+        for (int i = 0; i < 20; ++i) call();
+        q->wait();
+        if (r >= 2) warm.push_back(us(t0) / 20.0);
+    }
+    if (flush) sycl::free(flush, *q);
+    const double mb = (double) groups * (double) L.bytes / 1e6;
+    char buf[400];
+    std::snprintf(buf, sizeof buf,
+                  "expert replay (layer %lld, %d groups, cap %lld, %.2f MB): cold %.1f us (an empty kernel's submit+wait "
+                  "%.1f us), warm %.1f us per call back to back = %.1f GB/s",
+                  (long long) l, groups, (long long) cap, mb, med(cold), med(empty), med(warm), mb * 1e3 / std::max(1e-9, med(warm)));
+    return buf;
+}
+
 std::string Verifier::profile_report() {
     if (!prof_on_ || prof_windows_ == 0) return std::string();
     static const char* names[kProfPer] = {"-", "hc-read0", "q8+qkv/q-idx gemv", "conv", "ab", "z", "rec", "q8+kv-idx",

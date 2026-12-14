@@ -296,6 +296,10 @@ public:
     /// STRATA_VERIFY_PROFILE=1 - GPU stage times of the windows since the last call (ms per
     /// window), as one line; empty when off.
     std::string profile_report();
+    /// STRATA_EXP_EXPERT_REPLAY=1 (igpu-exp, a measurement): after the run, the last window's last-layer expert call
+    /// alone on this queue with its real plan, experts and activations - cold (caches flushed) and warm - as one
+    /// line; empty when off.  STRATA_EXP_EXPERT_REPLAY_T=n: the call's token count (default 1).
+    std::string expert_replay_report();
 
 private:
     RemoteExpertOpt* remote_opt_ = nullptr;

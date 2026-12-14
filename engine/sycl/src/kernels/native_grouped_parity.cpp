@@ -18,6 +18,7 @@
 #include <dpct/dpct.hpp>
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/core/geometry.hpp"
+#include "strata/ze_abi.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -885,6 +886,150 @@ void qwen4_bench(dpct::queue_ptr s, std::mt19937& rng, int nl) {
     dpct::destroy_event(e1);
 }
 
+// ------------------------------------------------------------------------------------------------ --qwen4pool [GiB [NL]]
+// Why the engine's first read of a layer's experts is ~4x slower than --qwen4bench: the engine picks 8 experts a token
+// from a ~10 GB pool, a different set each token, while --qwen4bench reads the same 480 MB every launch.  Here the
+// experts sit in a pool of GiB (default 10) held four ways - one device allocation (the engine with STRATA_SYCL_VMM=0),
+// host memory, and Level Zero VMM with 2 MiB physical chunks (the engine's default) or 64 MiB chunks - and each layer
+// reads either a fixed set ("fixed": the old bench) or a fresh random set from the whole pool ("random": the engine).
+// 24 graphs of NL layers are launched in turn, so a random run touches ~10 GB before any set comes back.
+struct Qwen4Pool {
+    uint8_t* base = nullptr;
+    size_t bytes = 0, chunk = 0;
+    std::string kind;
+    std::vector<ze_physical_mem_handle_t> ph;
+    ze_context_handle_t ctx = nullptr;
+    ze_device_handle_t dev = nullptr;
+
+    bool open(const std::string& k, size_t want) {
+        kind = k;
+        if (k == "device" || k == "host") {
+            bytes = want;
+            base = k == "device" ? (uint8_t*) sycl::malloc_device(want, dpct::get_in_order_queue())
+                                 : (uint8_t*) sycl::malloc_host(want, dpct::get_in_order_queue());
+            return base != nullptr;
+        }
+        const auto& z = strata::ze::api();
+        if (!z.virtualMemReserve || !z.physicalMemCreate || !z.virtualMemMap) return false;
+        const sycl::context sctx = dpct::get_default_context();
+        const sycl::device sdev = dpct::get_current_device();
+        ctx = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(sctx);
+        dev = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(sdev);
+        const size_t want_chunk = k == "vmm64m" ? (size_t) 64 << 20 : (size_t) 2 << 20;
+        size_t pg = 0;
+        if (z.virtualMemQueryPageSize(ctx, dev, want_chunk, &pg) != ZE_RESULT_SUCCESS || pg == 0) return false;
+        chunk = (want_chunk + pg - 1) / pg * pg;
+        const size_t n = (want + chunk - 1) / chunk;
+        bytes = n * chunk;
+        void* va = nullptr;
+        if (z.virtualMemReserve(ctx, nullptr, bytes, &va) != ZE_RESULT_SUCCESS || !va) return false;
+        base = (uint8_t*) va;
+        for (size_t i = 0; i < n; ++i) {
+            ze_physical_mem_desc_t d{};
+            d.stype = ZE_STRUCTURE_TYPE_PHYSICAL_MEM_DESC;
+            d.size = chunk;
+            ze_physical_mem_handle_t h = nullptr;
+            if (z.physicalMemCreate(ctx, dev, &d, &h) != ZE_RESULT_SUCCESS || !h) return false;
+            ph.push_back(h);
+            if (z.virtualMemMap(ctx, base + i * chunk, chunk, h, 0, ZE_MEMORY_ACCESS_ATTRIBUTE_READWRITE) != ZE_RESULT_SUCCESS)
+                return false;
+        }
+        std::printf("    (%s: %zu physical chunks of %.0f MiB, page size %.0f KiB)\n", k.c_str(), n,
+                    chunk / 1048576.0, pg / 1024.0);
+        return true;
+    }
+    void close() {
+        if (!base) return;
+        if (kind == "device" || kind == "host") sycl::free(base, dpct::get_in_order_queue());
+        else {
+            const auto& z = strata::ze::api();
+            for (size_t i = 0; i < ph.size(); ++i) {
+                z.virtualMemUnmap(ctx, base + i * chunk, chunk);
+                z.physicalMemDestroy(ctx, ph[i]);
+            }
+            z.virtualMemFree(ctx, base, bytes);
+        }
+        base = nullptr;
+        ph.clear();
+    }
+};
+
+void qwen4_pool(dpct::queue_ptr s, std::mt19937& rng, double gib, int nl) {
+    std::vector<int> w1(8, 1), w4(16, 1);
+    w4.insert(w4.end(), 8, 2);
+    const struct { const char* what; int T; const std::vector<int>* sizes; } shapes[] = {
+        {"1 token, 8x1", 1, &w1}, {"4 tokens, 24 groups / 32", 4, &w4}};
+    constexpr int kGraphs = 24;
+    const char* only = std::getenv("QWEN4POOL_KINDS");   // e.g. "device,vmm2m"
+    std::printf("\n--qwen4pool: IQ3_XXS/IQ3_S experts in a %.1f GiB pool, %d layers per graph, %d graphs in turn;"
+                " us per call (wall clock, median of 5 rounds)\n", gib, nl, kGraphs);
+    for (const char* kind : {"device", "host", "vmm2m", "vmm64m"}) {
+        if (only && !std::strstr(only, kind)) continue;
+        Setup S(18, 21, 2048, 512, 4, 8, 24, rng, s);
+        Qwen4Pool P;
+        const size_t want = (size_t) (gib * 1073741824.0);
+        if (!P.open(kind, want)) {
+            std::printf("  %-7s could not allocate %.1f GiB\n", kind, gib);
+            P.close();
+            continue;
+        }
+        const size_t n_slots = P.bytes / S.slot;
+        for (size_t j = 0; j < n_slots; ++j)   // real expert bytes in every slot
+            s->memcpy(P.base + j * S.slot, S.blobs + S.slot * (j % S.n_blobs), S.L.bytes);
+        s->wait();
+        for (const auto& sh : shapes) {
+            Setup T(18, 21, 2048, 512, sh.T, 8, 24, rng, s);
+            const int ng = T.plan_sizes(*sh.sizes, 0, rng);
+            for (const bool random : {false, true}) {
+                std::vector<unsigned long long*> tables;
+                std::vector<sycl::ext::oneapi::experimental::command_graph<
+                    sycl::ext::oneapi::experimental::graph_state::executable>*> graphs;
+                for (int gi = 0; gi < kGraphs; ++gi) {
+                    std::vector<unsigned long long*> lp;
+                    for (int l = 0; l < nl; ++l) {
+                        std::vector<unsigned long long> p;
+                        std::vector<size_t> pick;
+                        while ((int) pick.size() < ng) {
+                            const size_t j = random ? std::uniform_int_distribution<size_t>(0, n_slots - 1)(rng)
+                                                    : (size_t) (l * ng + (int) pick.size()) % n_slots;
+                            if (std::find(pick.begin(), pick.end(), j) == pick.end()) pick.push_back(j);
+                        }
+                        for (size_t j : pick) p.push_back((unsigned long long) (P.base + j * S.slot));
+                        unsigned long long* dp = dalloc<unsigned long long>(p.size());
+                        s->memcpy(dp, p.data(), p.size() * 8).wait();
+                        lp.push_back(dp);
+                        tables.push_back(dp);
+                    }
+                    dpct::experimental::command_graph_ptr g;
+                    dpct::experimental::begin_recording(s);
+                    for (int l = 0; l < nl; ++l)
+                        k::native_expert_grouped(T.L, lp[l], T.start, T.n, T.dst, T.tok, T.cap, T.cap, T.xq, T.scr, T.out, s, 0);
+                    dpct::experimental::end_recording(s, &g);
+                    graphs.push_back(new sycl::ext::oneapi::experimental::command_graph<
+                                     sycl::ext::oneapi::experimental::graph_state::executable>(g->finalize()));
+                    delete g;
+                }
+                std::vector<float> t;
+                for (int i = 0; i < 7; ++i) {
+                    const auto t0 = std::chrono::steady_clock::now();
+                    for (auto* ge : graphs) s->ext_oneapi_graph(*ge);
+                    s->wait();
+                    const float us = std::chrono::duration<float, std::micro>(std::chrono::steady_clock::now() - t0).count() /
+                                     (float) (kGraphs * nl);
+                    if (i >= 2) t.push_back(us);
+                }
+                const double mb = (double) ng * (double) S.L.bytes / 1e6, us = median(t);
+                std::printf("  %-7s %-26s %-6s %8.2f us  %6.2f MB  %6.1f GB/s\n", kind, sh.what, random ? "random" : "fixed",
+                            us, mb, mb * 1e3 / us);
+                std::fflush(stdout);
+                for (auto* ge : graphs) delete ge;
+                for (auto* p : tables) sycl::free(p, dpct::get_in_order_queue());
+            }
+        }
+        P.close();
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -893,6 +1038,10 @@ int main(int argc, char** argv) {
     ck(DPCT_CHECK_ERROR(s = dpct::get_current_device().create_queue(true)),
        "stream");
     std::mt19937 rng(316);
+    if (argc > 1 && std::string(argv[1]) == "--qwen4pool") {   // timings only: the experts in a large pool, four ways
+        qwen4_pool(s, rng, argc > 2 ? std::atof(argv[2]) : 10.0, argc > 3 ? std::atoi(argv[3]) : 40);
+        return 0;
+    }
     if (argc > 1 && std::string(argv[1]) == "--qwen4bench") {   // timings only, Qwen4-35B-A3B's expert shapes
         qwen4_bench(s, rng, argc > 2 ? std::atoi(argv[2]) : 40);
         dpct::get_current_device().destroy_queue(s);

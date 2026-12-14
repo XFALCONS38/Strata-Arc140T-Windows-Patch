@@ -15066,6 +15066,10 @@ int main(int argc, char **argv) try {
                         ver.ms_commit / rounds,
                         (double) (drive.d.multi_misses - misses0) / (double) (rounds * g.n_layers),
                         (double) (drive.d.multi_entries - entries0) / (double) (rounds * g.n_layers));
+        if (rounds > 0) {   // STRATA_EXP_EXPERT_REPLAY=1 (igpu-exp): the last layer's expert call alone
+            const std::string rep = ver.expert_replay_report();
+            if (!rep.empty()) std::printf("%-24s %s\n", "expert replay", rep.c_str());
+        }
         if (rounds > 0)
             std::printf("%-24s gate/up %.3f  quantize %.3f  down %.3f ms/round; %.1f GB/s over the rows phases; "
                         "CPU pool call %.3f ms/round\n", "pool multi", pool.ms_multi_gu / rounds,
