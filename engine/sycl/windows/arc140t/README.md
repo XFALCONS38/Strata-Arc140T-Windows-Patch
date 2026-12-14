@@ -59,6 +59,8 @@ keep the plain kernels.
    device). Set Intel Graphics Software's "Shared GPU Memory Override" to 77% (24.2 GB on 32 GB) and restart; then all 10,240
    experts are resident with `STRATA_UMA_HEADROOM_GIB=2`. The size SYCL reported after the change (21.7 GiB) is from an
    earlier session; its raw log was not kept.
+   **Check this setting after every Intel graphics driver update.** On the test laptop, the update to driver 32.0.101.9150
+   brought the memory SYCL reports back to 14.31 GiB, and the engine then refused to start ("experts ... have no room").
 4. **Launcher**: set `run_config` in `launcher/settings.ini` to the run config from step 2 and start
    `launcher/Start-Strata.bat`. `Start-Strata.ps1 -DryRun` only writes `<run config>.launcher.json`. Every option in
    `settings.ini` is commented, and all speed switches it sets are exact: the output text is unchanged.
@@ -79,6 +81,27 @@ Two environment settings in the run config are needed on this GPU: `STRATA_ONE_T
 | c0fae7f78 | `STRATA_EXP_CACHE_VMM` (expert cache in Level Zero VMM 2 MiB chunks) | off |
 | 1c4bd6e96 | `STRATA_EXP_WG_GU` / `STRATA_EXP_WG_DOWN` (64/128-thread expert work-groups) | off |
 | 703a84bcc | `STRATA_EXP_ROOT_SYSTEM`, `STRATA_EXP_SESSION_ROOT` (system prompt reuse, see below) | on |
+
+## How the patch works, from start to finish
+
+1. **Build.** `build_sycl_windows.py` builds upstream's SYCL engine with Visual Studio and oneAPI for one model shape (`q4_lite`,
+   the shape of Qwen4-35B-A3B). The patch adds no new kernels; it changes which existing ones the engine picks on this GPU.
+2. **Device.** At start the engine identifies the Arc 140T (architecture id, PCI id or name) and uses the kernels upstream wrote
+   for Alchemist cards, which have the same matrix units. On this GPU the one-token decode path is also switched to the split
+   commit (`STRATA_ONE_TOKEN_COMMIT=0`), measured 7.9 -> 11.3 tok/s.
+3. **Model.** `igpu_qwen4.py` uses only GGUF files already on the PC: it makes the views and packs upstream's tools expect,
+   extracts the draft layer, and writes a run config that listens on `127.0.0.1`. It downloads nothing.
+4. **Memory.** With the shared-memory override, all 10,240 experts stay in the memory the GPU shares with the system, so decoding
+   never waits on the CPU (`STRATA_VERIFY_NO_HOST=1`).
+5. **Launcher.** `Start-Strata.ps1` reads `settings.ini`, checks every value, writes `<run config>.launcher.json` and starts
+   upstream's server (`terminal/serve/server.py`) with it. It never changes the run config itself.
+6. **Prompt reuse.** `STRATA_EXP_ROOT_SYSTEM` (engine, on by default) moves upstream's in-memory system-prompt checkpoint past
+   Qwen4's own leading system turn, so a new chat with the same system prompt reuses it instead of reading it again.
+7. **Saved session (optional).** `STRATA_EXP_SESSION_ROOT` (engine, on by default) makes upstream's session save (the
+   `/slots/0?action=save` endpoint) also keep that system-prompt checkpoint. The launcher uses it only when `stock_pot = on`.
+
+Everything else (the server, the app, the drafters, the formats, the prompt cache, the session files, the update mechanism) is
+upstream Strata, unchanged.
 
 ## How the measurements were made
 
@@ -179,8 +202,9 @@ Qwen4's chat template starts every prompt with its own 13-token system turn ("Re
 system-prompt checkpoint is placed at the first turn boundary when it is at least `--prompt-cache-root` (2,048) tokens in, so with
 this template no checkpoint was kept and every new chat read the whole system prompt again. `STRATA_EXP_ROOT_SYSTEM` skips leading
 turns of the same role, so the checkpoint lands after the whole system part. `STRATA_EXP_SESSION_ROOT` makes a saved session file
-keep that checkpoint as well as the deepest one, so a session restored after a restart serves new chats. The launcher saves the
-session after the first request with a prompt of 2,048 tokens or more and restores it at start.
+keep that checkpoint as well as the deepest one, so a session restored after a restart serves new chats. With `stock_pot = on`
+in `settings.ini` (off by default; read "Security and privacy" first) the launcher saves the session after the first request with
+a prompt of 2,048 tokens or more and restores it at start.
 
 Test: a 12,901-token system prompt (built from repository files) and short questions, greedy decoding.
 
@@ -193,6 +217,23 @@ Test: a 12,901-token system prompt (built from repository files) and short quest
 
 With the engine's default free-RAM floor (2,560 MiB) the restore was refused on this laptop (2,695 MiB free); the launcher sets
 `--conversation-cache-min-free-mib` to the Windows reserve (1,024 MiB by default).
+
+## Security and privacy
+
+Upstream's [SECURITY.md](../../../../.github/SECURITY.md) describes upstream Strata. This section covers only what the patch adds or
+changes. Report a problem with the patch privately through this repository's **Security** tab ("Report a vulnerability"), not to
+upstream.
+
+| Area | What the patch does | How it is handled |
+| --- | --- | --- |
+| Saved session (`stock_pot`) | When on, writes a session file to disk. The file holds the full text (as token ids) of the system prompt and of the whole first conversation whose prompt has 2,048+ tokens, plus the model's state for it. It stays until deleted. | **Off by default.** When turned on, the launcher limits the `pots` folder to your Windows account and SYSTEM (inherited permissions removed) and refuses to start if it cannot. `settings.ini` says what the file contains. Delete the `pots` folder to remove it. |
+| Loading a saved session | The engine reads a file from disk at start. | Only from the `pots` folder above. Upstream's server rejects unsafe file names, and the engine checks the file's format, checksum and model fingerprint before using it. A file that does not match is renamed `stockpot.bin.old`, not loaded. |
+| Network | The run config from `igpu_qwen4.py` listens on `127.0.0.1` (this PC only). | The launcher refuses to start if a run config is changed to listen on the network without an `api_key`. With a key, the launcher sends it on its own calls. The test scripts always use `127.0.0.1`. |
+| Save/load endpoint | `/slots/0?action=save` and `?action=restore` exist only when a save folder is set, i.e. only with `stock_pot = on` or in the test scripts. | On this PC only by default; with a network host it requires the API key (upstream's rule for every `POST`). |
+| In-memory prompt reuse (`STRATA_EXP_ROOT_SYSTEM`) | Keeps the processed system prompt in memory between chats. Nothing is written to disk. | Same as upstream's prompt cache: gone when the server stops. If the server is shared with other people over the network, one client could tell from the response time whether a system prompt is already cached. `STRATA_EXP_ROOT_SYSTEM=0` turns it off. |
+| Downloads | None. The launcher, `igpu_qwen4.py`, the test scripts and the benchmark make no internet connection. | - |
+| Scripts | `Start-Strata.bat` runs `Start-Strata.ps1` with PowerShell's script policy bypassed for that one script. | Read the script before running it; it is short and commented. |
+| Logs | `pots/stockpot.log` records when a session was saved or loaded, with the server's reply (token counts, file name). | No conversation text is logged. |
 
 ## Which devices can run this
 

@@ -18,6 +18,7 @@ New-Item -ItemType Directory -Force $Out, (Join-Path $H "pots") | Out-Null
 
 $j = Get-Content $RunConfig -Raw | ConvertFrom-Json
 $j.port = $Port
+$j | Add-Member -NotePropertyName host -NotePropertyValue "127.0.0.1" -Force   # test server: this PC only, whatever the run config says
 if ($Spec -gt 0) { $j.qwen4_mtp_spec = $Spec }
 if ($Exe) { $j.exe = $Exe }
 $j.log = Join-Path $Out "engine-$Name.log"

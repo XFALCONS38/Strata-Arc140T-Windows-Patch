@@ -49,6 +49,13 @@ $j = Get-Content $Tpl -Raw | ConvertFrom-Json
 $j.exe  = $exe
 $j.port = $port
 
+# ---- network: this PC only, unless an API key protects the server ----
+$apiKey = if ($j.api_key) { [string]$j.api_key } elseif ($env:STRATA_API_KEY) { $env:STRATA_API_KEY } else { '' }
+$hostSet = if ($j.host) { [string]$j.host } else { '127.0.0.1' }
+if ($hostSet -notin @('127.0.0.1', 'localhost', '::1') -and -not $apiKey) {
+    Fail "the run config sets host = $hostSet (reachable from other devices) but no api_key. Set an api_key in the run config, or host = 127.0.0.1."
+}
+
 # ---- arguments ----
 $a = [System.Collections.ArrayList]@($j.args)
 function Set-Arg($name, $value) {
@@ -67,10 +74,14 @@ elseif ($wl -ne 'full') { Fail "word_list = $wl is not one of: en, cjk, full" }
 
 # ---- memory: the processed system prompt saved to disk and loaded back at start ----
 $Pots = Join-Path (Split-Path -Parent $Tpl) "pots"
-$pot = On 'stock_pot' 'on'
+$pot = On 'stock_pot' 'off'
 Remove-Arg '--conversation-cache-min-free-mib'
 if ($pot) {
     New-Item -ItemType Directory -Force $Pots | Out-Null
+    # the saved session holds the text of a conversation: make the folder readable by this Windows account (and SYSTEM) only
+    $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    & icacls $Pots /inheritance:r /grant:r "*${me}:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" | Out-Null
+    if ($LASTEXITCODE -ne 0) { Fail "could not limit access to $Pots to your account (icacls exit $LASTEXITCODE); set stock_pot = off or fix the folder's permissions" }
     $j | Add-Member -NotePropertyName slot_save_path -NotePropertyValue $Pots -Force
     Set-Arg '--conversation-cache-min-free-mib' ([string]([int]$reserve * 1024))   # the engine's own floor is 2560 MiB
 } else {
@@ -130,15 +141,16 @@ if ($freeGB -lt (17 + [int]$reserve)) {
 # ---- once the model is loaded (background): load the saved system prompt, open the app, save one after the first long chat ----
 $openApp = (On 'open_app' 'no') -and (Test-Path $App)
 if ($openApp -or $pot) {
-    Start-Job -ArgumentList $port, $App, $openApp, $pot, $Pots -ScriptBlock {
-        param($port, $App, $openApp, $pot, $Pots)
+    Start-Job -ArgumentList $port, $App, $openApp, $pot, $Pots, $apiKey -ScriptBlock {
+        param($port, $App, $openApp, $pot, $Pots, $apiKey)
         $base = "http://127.0.0.1:$port"
+        $hdr = @{}; if ($apiKey) { $hdr['Authorization'] = "Bearer $apiKey" }   # the server asks for the key on /slots and every POST
         $file = Join-Path $Pots "stockpot.bin"
         $log = Join-Path $Pots "stockpot.log"
         function Note($m) { Add-Content $log ("{0}  {1}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $m) }
         function Slot($action) {
             try { $r = Invoke-WebRequest "$base/slots/0?action=$action" -Method Post -Body '{"filename":"stockpot.bin"}' `
-                       -ContentType 'application/json' -UseBasicParsing -TimeoutSec 600
+                       -ContentType 'application/json' -Headers $hdr -UseBasicParsing -TimeoutSec 600
                   return @($true, $r.Content) }
             catch { $m = $_.ErrorDetails.Message; if (-not $m) { $m = $_.Exception.Message }; return @($false, $m) }
         }
@@ -153,13 +165,15 @@ if ($openApp -or $pot) {
             $r = Slot 'restore'
             if ($r[0]) { $have = $true; Note "loaded: $($r[1])" }
             elseif ($r[1] -match 'RAM|memory') { $have = $true; Note "kept, not loaded (not enough free RAM): $($r[1])" }
-            else { Move-Item $file "$file.old" -Force; Note "did not match this engine or these settings, moved to stockpot.bin.old: $($r[1])" }
+            elseif ($r[1] -match 'fingerprint|another model|version|header|not a Strata session') {
+                Move-Item $file "$file.old" -Force; Note "did not match this engine or these settings, moved to stockpot.bin.old: $($r[1])" }
+            else { Note "not loaded, file kept: $($r[1])"; return }
         }
         if ($openApp) { Start-Process $App }
         if (-not $pot -or $have) { return }
         while ($true) {   # no saved prompt yet: save one after the first finished request with a prompt of 2048+ tokens
             Start-Sleep 15
-            try { $s = (Invoke-WebRequest "$base/slots" -UseBasicParsing -TimeoutSec 5).Content | ConvertFrom-Json } catch { return }
+            try { $s = (Invoke-WebRequest "$base/slots" -Headers $hdr -UseBasicParsing -TimeoutSec 5).Content | ConvertFrom-Json } catch { return }
             if ($s -and -not $s[0].is_processing -and $s[0].n_prompt_tokens -ge 2048) {
                 Start-Sleep 5
                 $r = Slot 'save'
