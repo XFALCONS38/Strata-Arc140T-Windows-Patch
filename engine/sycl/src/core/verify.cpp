@@ -1893,8 +1893,16 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                         stage,(size_t)per * lay.max_blob,batch_env ? std::atoi(batch_env) : 8,
                         copy_env ? std::atoi(copy_env) : 0);
                 } else {
-                    native_expert_grouped(L, gp, gs, gn, p_dst, p_tok, cap, cap,
-                                          nat_xq_ + (size_t) tb * (N / 32) * 36, hit_scratch_, dst_buf, cs, gy);
+                    // STRATA_EXP_EXPERT_REPEAT=N (igpu-exp, a measurement): launch the expert step N times (0 skips it,
+                    // which changes the text). It overwrites its rows, so N >= 1 leaves the output unchanged and the
+                    // time per extra launch is this step's cost inside the real engine.
+                    static const int exp_rep = [] {
+                        const char* v = std::getenv("STRATA_EXP_EXPERT_REPEAT");
+                        return v && *v ? std::max(0, std::atoi(v)) : 1;
+                    }();
+                    for (int rep = 0; rep < exp_rep; ++rep)
+                        native_expert_grouped(L, gp, gs, gn, p_dst, p_tok, cap, cap,
+                                              nat_xq_ + (size_t) tb * (N / 32) * 36, hit_scratch_, dst_buf, cs, gy);
                 }
             } else {
                 moe_grouped_s2(gp, gs, gn, p_dst, p_tok, cap, cap, hit_xq_ + (size_t) tb * (N / 32) * 34,
