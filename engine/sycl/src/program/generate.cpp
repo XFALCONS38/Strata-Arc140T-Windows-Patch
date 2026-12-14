@@ -12342,6 +12342,15 @@ int main(int argc, char **argv) try {
             if (o.prompt_cache > 0 && o.turn_token >= 0 && o.prompt_cache_root > 0 && (read_from == 0 || resumed_from0))
                 for (int64_t i = 1; i < last_turn; ++i)
                     if (ids[(size_t) i] == o.turn_token) {
+                        // igpu-exp (STRATA_EXP_ROOT_SYSTEM, default on; =0 off): a template that opens with its own short
+                        // system turn (Qwen4: "Reasoning effort is set to ...") puts the client's system prompt in a SECOND
+                        // system turn.  Leading turns of the first turn's role are skipped, so the root lands after the
+                        // whole system part instead of at token 13 (which is under --prompt-cache-root: no root at all).
+                        static const bool root_skip_sys = [] {
+                            const char* e = std::getenv("STRATA_EXP_ROOT_SYSTEM");
+                            return !(e && e[0] == '0');
+                        }();
+                        if (root_skip_sys && i + 1 < last_turn && ids[(size_t) i + 1] == ids[1]) continue;
                         if (i >= o.prompt_cache_root) root_at = i;
                         break;
                     }

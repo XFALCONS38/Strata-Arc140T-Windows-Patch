@@ -1225,7 +1225,22 @@ bool session_save_checkpoints(const std::vector<ConversationCheckpoint>& chain, 
                               std::vector<ConversationCheckpoint>& out, std::string& why) {
     out.clear();
     const ConversationCheckpoint* deepest = session_deepest_checkpoint(chain);
-    if (admit && !admit(session_save_peak_bytes(deepest, live), why)) return false;
+    // igpu-exp (STRATA_EXP_SESSION_ROOT, default on; =0 off): also keep the shallowest checkpoint - the root at the end
+    // of the system prompt - so a file restored after a restart serves a NEW chat of the same client, not only the
+    // saved chat's next turn (the "stock pot").
+    static const bool keep_root = [] {
+        const char* e = std::getenv("STRATA_EXP_SESSION_ROOT");
+        return !(e && e[0] == '0');
+    }();
+    const ConversationCheckpoint* root = nullptr;
+    if (keep_root)
+        for (const auto& c : chain)
+            if (&c != deepest && c.ids.size() < (deepest ? deepest->ids.size() : ~size_t(0)) &&
+                (!root || c.ids.size() < root->ids.size())) root = &c;
+    uint64_t need = session_save_peak_bytes(deepest, live);
+    if (root) need = sat_add(need, sat_mul(2, root->bytes()));
+    if (admit && !admit(need, why)) return false;
+    if (root) out.push_back(*root);
     if (deepest) out.push_back(*deepest);
     return true;
 }
