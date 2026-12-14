@@ -4,8 +4,9 @@ This page describes an unofficial patch on top of [Strata](https://github.com/Ni
 The patch adds Windows support for the integrated Intel Arc 140T GPU; everything else is upstream Strata. It is not part of the
 official project. The changes were written by Claude, an AI model made by Anthropic.
 
-Everything on this page was done and measured on one laptop (Core Ultra 7 255H, 32 GB) in December 2026, on Intel
-graphics driver 32.0.101.8860. Every number here comes from that laptop. Nothing on this page is copied from upstream Strata's measurements.
+Everything on this page was done and measured on one laptop (Core Ultra 7 255H, 32 GB) in December 2026. The patch was
+developed and first measured on Intel graphics driver 32.0.101.8860; the install guide and the main speed results were then
+repeated in a fresh install on driver 32.0.101.9150 (see "Results on driver 32.0.101.9150"). Every number here comes from that laptop. Nothing on this page is copied from upstream Strata's measurements.
 The section "Built on upstream Strata" at the end lists what this patch uses from the original project.
 **Maintenance:** none is promised. This is a snapshot provided as is (MIT, no warranty). Problems can be reported privately through this
 repository's **Security** tab; reports may or may not be acted on.
@@ -25,16 +26,17 @@ patch is based on against this branch) shows every changed line.
 | `bench/run_case.ps1` | Starts a private server on port 8097 with extra engine flags, runs a suite, stops the server |
 | `bench/results.jsonl` | Raw results of every end-to-end run reported below |
 | `bench/kbench/` | Stand-alone SYCL micro-benchmark of the IQ3_XXS expert-row read patterns |
+| `bench/strata-bench/` | Strata's own benchmark (`terminal/tools/strata_bench.py`) of the setup INSTALL.md produces, driver 32.0.101.9150 |
 
 ## Test system
 
 | Item | Value |
 | --- | --- |
-| CPU / GPU | Core Ultra 7 255H, integrated Arc 140T (8086:7D51), driver 32.0.101.8860 |
+| CPU / GPU | Core Ultra 7 255H, integrated Arc 140T (8086:7D51); driver 32.0.101.8860 (development), 32.0.101.9150 (repeat) |
 | RAM | 32 GB LPDDR5X-7467 (31.4 GB usable), shared by CPU and GPU; 119 GB/s theoretical, 86-93 GB/s measured |
 | OS | Windows 11 |
 | Toolchain | Visual Studio 2022 Build Tools, Intel oneAPI DPC++ 2026.2, JIT build (no AOT target), engine shape `q4_lite` |
-| Model | Qwen4-35B-A3B UD-IQ3_XXS (Unsloth), both of its files: file 1 the model, file 2 the PLE table. The draft layer is made from file 1. Nothing else is downloaded. |
+| Model | Qwen4-35B-A3B UD-IQ3_XXS (Unsloth), both of its files: file 1 the model, file 2 the PLE table. The draft layer is made from file 1. Nothing else is downloaded. (The development runs on driver 8860 used a draft layer made from a separate file; see "Results on driver 32.0.101.9150".) |
 | Memory setting | Intel Graphics Software "Shared GPU Memory Override" at about 24 GB (the 77% position on 32 GB; see Setup, step 3) |
 
 Expert formats in this model file: layers 0-23 gate/up IQ3_XXS, down IQ3_S; layers 24-31 IQ4_XS / Q4_K; layers 32-39 IQ3_S / IQ4_XS.
@@ -63,16 +65,18 @@ keep the plain kernels.
    on 32 GB). The fast decode (`STRATA_VERIFY_NO_HOST=1`) needs every expert in the GPU's pool, and Windows counts the cache and
    the pinned mirror against that cap, so at the default ~16 GB the 17 GB IQ3_XXS model does not fit (wrong text or a lost
    device). Set Intel Graphics Software's "Shared GPU Memory Override" to about 24 GB (on a 32 GB laptop: the slider's 77% position, 24.2 GB) and restart; then all 10,240
-   experts are resident with `STRATA_UMA_HEADROOM_GIB=2`. The size SYCL reported after the change (21.7 GiB) is from an
-   earlier session; its raw log was not kept.
+   experts are resident (13.2 GiB of expert cache). With the setting at about 24 GB, SYCL reports 20.20 GiB of global memory
+   (driver 32.0.101.9150).
    **Check this setting after every Intel graphics driver update.** On the test laptop, the update to driver 32.0.101.9150
    brought the memory SYCL reports back to 14.31 GiB, and the engine then refused to start ("experts ... have no room").
+   Setting it again fixed it.
 4. **Launcher**: set `run_config` in `launcher/settings.ini` to the run config from step 2 and start
    `launcher/Start-Strata.bat`. `Start-Strata.ps1 -DryRun` only writes `<run config>.launcher.json`. Every option in
    `settings.ini` is commented, and all speed switches it sets are exact: the output text is unchanged.
 
-Two environment settings in the run config are needed on this GPU: `STRATA_ONE_TOKEN_COMMIT=0` (see "Kept" below) and
-`STRATA_WIN_L0_DIRECT_COPY=0` (with direct copies the device was lost at start).
+The run config sets `STRATA_ONE_TOKEN_COMMIT=0` (see "Kept" below). During development on driver 32.0.101.8860 the device
+was also lost at start unless `STRATA_WIN_L0_DIRECT_COPY=0` was set; the run config from `igpu_qwen4.py` does not set it,
+and on driver 32.0.101.9150 it ran without it.
 
 ## Engine changes (commits on top of upstream Strata)
 
@@ -94,7 +98,7 @@ Two environment settings in the run config are needed on this GPU: `STRATA_ONE_T
    the shape of Qwen4-35B-A3B). The patch adds no new kernels; it changes which existing ones the engine picks on this GPU.
 2. **Device.** At start the engine identifies the Arc 140T (architecture id, PCI id or name) and uses the kernels upstream wrote
    for Alchemist cards, which have the same matrix units. On this GPU the one-token decode path is also switched to the split
-   commit (`STRATA_ONE_TOKEN_COMMIT=0`), measured 7.9 -> 11.3 tok/s.
+   commit (`STRATA_ONE_TOKEN_COMMIT=0`), worth 1-6% on driver 32.0.101.9150 (see "Kept").
 3. **Model.** `igpu_qwen4.py` uses only GGUF files already on the PC: it makes the views and packs upstream's tools expect,
    extracts the draft layer, and writes a run config that listens on `127.0.0.1`. It downloads nothing.
 4. **Memory.** With the shared-memory override, all 10,240 experts stay in the memory the GPU shares with the system, so decoding
@@ -119,14 +123,14 @@ upstream Strata, unchanged.
   characters of `hy4_kind.py` (1,773 prompt tokens, 700 generated) and a 250-word story (39 prompt tokens, 341 generated).
   tok/s is the server's `predicted_n / predicted_ms`.
 - **Kernel times.** `STRATA_KPROF` in eager mode (kernel-by-kernel timing), per 2-token verify window.
-- **Driver.** All runs used Intel graphics driver 32.0.101.8860. Windows Update later replaced it with 32.0.101.9150; nothing on this
-  page has been measured on 9150 yet.
+- **Driver.** The development runs used Intel graphics driver 32.0.101.8860. Windows Update then installed 32.0.101.9150; the
+  section "Results on driver 32.0.101.9150" repeats the main results on it. Results outside that section are from 8860.
 - **Conditions.** Fans set to maximum performance. Run-to-run variation was ±5-12%. The first run after a rebuild is about 10%
   slower (JIT compile), so it was not used.
 
 ## Results
 
-### Where the time goes (kernel profile, one 2-token window, 91.4 ms total)
+### Where the time goes (kernel profile, one 2-token window, 91.4 ms total, driver 8860)
 
 | Kernel group | ms |
 | --- | --- |
@@ -144,7 +148,7 @@ Sustained decode without the draft layer: about 100 ms per token.
 
 | Change | Result | Exact |
 | --- | --- | --- |
-| One-token GDN commit split (`STRATA_ONE_TOKEN_COMMIT=0`) | 7.9 -> 11.3 tok/s decode, 16K context, int8 KV, (recorded in commit a7f92ccfe). Per token, the self-committing kernel took 46 of 125 ms and the split path 3.6 ms; prompt about 28 tok/s at the time (these three from an earlier session; raw log not kept) | yes |
+| One-token GDN commit split (`STRATA_ONE_TOKEN_COMMIT=0`) | Driver 32.0.101.9150, no draft layer, the three prompts: 15.09 / 26.84 / 12.56 tok/s with it, 14.18 / 26.50 / 11.82 without (+1% to +6%). The development notes recorded a much larger gain on driver 8860 (7.9 -> 11.3 tok/s, in commit a7f92ccfe's message); that raw log was not kept and the gain was not reproduced on 9150. | yes |
 | MTP draft layer, window 3 | best of 2-5 (4 about equal, 5 slower) | yes |
 | English draft vocabulary for the MTP drafter (`word_list = en`) | draft time 18.5 -> 9.4 ms per round, about 7-12% end to end | yes |
 | 8-switch kernel combination (`STRATA_IQ3XXS_GU_ROW_REUSE`, `STRATA_EXPERT_ROW_E3`, `STRATA_GR_LO_REUSE`, `STRATA_GR_CACHED_NORM`, `STRATA_RESIDENT_PLAN_COMPACT`, `STRATA_Q6_SHAPE_GRF`, `STRATA_MMVQ_SHAPE_RPW`, `STRATA_QSA_SCORES_TRANSPOSED`) | decode time -1.7%, prompt speed +1.5% | yes |
@@ -183,7 +187,11 @@ These runs were made while a Strata server was loaded on the same GPU.
 
 The expert kernels are limited by decode work (table lookups and sign handling), not by memory bandwidth.
 
-### End-to-end speed and draft settings (`bench/results.jsonl`)
+### End-to-end speed and draft settings (`bench/results.jsonl`, driver 8860)
+
+These runs used the development run config, which differs from what INSTALL.md produces: its draft layer was made from a
+separate file (`mtp-Qwen4-35B-A3B-Q8_0.gguf`, the published MTP sidecar for this model, converted to IQ4_NL), the KV cache was `k8v4`, and a few limits
+differed. The next section measures it again beside the INSTALL.md setup.
 
 Each row is one fresh server; the same three prompts; all rows produced identical text (hashes 6be8e05d78 / 41afbdf827 / c05d001989).
 The suffix (copy-ahead) drafter is on in every row (engine default `--suffix-draft 3`).
@@ -201,6 +209,52 @@ was used in 3 of 146 windows.
 
 Engine before and after commit 703a84bcc, run back to back: 18.31 / 29.42 / 13.87 tok/s before, 18.49 / 28.97 / 13.60 tok/s after,
 identical text.
+
+### Results on driver 32.0.101.9150
+
+Repeated after Windows Update installed driver 32.0.101.9150, in a fresh install made by following [INSTALL.md](INSTALL.md)
+step by step: clone, Python packages, the engine from the release, the two model files (checked against the SHA-256 in the
+guide; the download links were checked to resolve to the listed sizes, not downloaded again), `igpu_qwen4.py`, the launcher.
+Preparing the model took about 2 minutes; the server was ready about 35 seconds after start. After preparation, file 1 is not
+used: the server ran with it hidden. It is needed only to prepare again. The laptop's fan setting was not changed for these runs.
+
+The same three prompts and method as above, one fresh server per row (`bench/run_case.ps1`):
+
+| Configuration | Summary tok/s | Code rewrite tok/s | Story tok/s | Text |
+| --- | --- | --- | --- | --- |
+| INSTALL.md setup (draft layer from file 1) | 19.61 | 32.28 | 15.51 | reference |
+| INSTALL.md setup, draft layer from the separate Q8_0 file | 20.02 | 31.58 | 15.90 | same as reference |
+| INSTALL.md setup, no draft layer (`--spec 2`) | 15.09 | 26.84 | 12.56 | same as reference |
+| INSTALL.md setup, no draft layer, `STRATA_ONE_TOKEN_COMMIT=1` | 14.18 | 26.50 | 11.82 | same as reference |
+| Development run config (the "spec 3" row above) | 21.50 | 31.91 | 15.05 | code and story identical to its driver 8860 run |
+
+Hashes: INSTALL.md setup cd646b1195 / 41afbdf827 / f0c0bb9729; development config 8ae71c5a86 / 41afbdf827 / c05d001989. The
+summary prompt is built from the repository's `README.md`, which has changed since the driver 8860 runs, so its hash cannot match
+theirs; these runs used `README.md` as of commit 0d4513943. The story text of the two configs differs because their KV cache formats differ (`int8` and `k8v4`); each is reproducible.
+
+Where the draft layer comes from makes no difference beyond run-to-run variation, so the INSTALL.md setup needs only the two
+IQ3_XXS files.
+
+Strata's own benchmark (`terminal/tools/strata_bench.py`, community format, temperature 0, thinking off) of the INSTALL.md
+setup; the full report is in `bench/strata-bench/`:
+
+| Test | Median (range of runs) |
+| --- | --- |
+| Short chat: decode | 19.3 tok/s (18.1-23.5) |
+| Short chat: first token | 1.42 s (1.31-1.54) |
+| 4K-token prompt: reading / first token | 193.6 tok/s / 20.9 s |
+| 16K-token prompt: reading / first token | 196.7 tok/s / 81.7 s |
+| Agent session (6 turns, up to about 16K tokens): decode | 19.7 tok/s (18.0-23.1) |
+| Agent session: first token per follow-up turn | 19.7 s (10.6-35.6) |
+| Agent session: prompt tokens reused from the cache | 71.6% |
+
+With the draft layer from the separate file, the same benchmark gave 18.4 tok/s short-chat decode and a 1.61 s first token; the
+prompt and agent results were within 3%.
+
+Launcher checks on this driver: a run config set to listen on the network without an `api_key` is refused. With a key, requests
+without it or with a wrong key get HTTP 401. With `stock_pot = on`, the launcher saved the session through the key-protected
+endpoint (2,214 tokens, 227 MB, in a folder limited to the user's account and SYSTEM) and restored it after a restart in 0.22 s;
+the first new chat then reused 2,154 tokens of its system prompt (2.4 s instead of about 16 s).
 
 ### System prompt reuse and saved session
 

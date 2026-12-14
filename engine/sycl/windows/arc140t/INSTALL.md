@@ -3,8 +3,9 @@
 Step by step, from an empty laptop to a running model. This is an unofficial patch on top of
 [Strata](https://github.com/Niko1221/Strata); see [README.md](README.md) for what it changes and what was measured.
 
-> **Status:** every step below was run on the test laptop while the patch was developed, but the guide as a whole has not yet
-> been repeated from scratch in a fresh folder. That check is still to come; until then, treat it as a careful draft.
+> **Tested:** this guide was followed step by step on the test laptop (Intel driver 32.0.101.9150), in fresh folders from step 3
+> on. The model downloads in step 6 were checked by link (both resolve to the listed sizes) instead of being downloaded again;
+> the files already on the laptop match the listed SHA-256.
 
 ## What you need
 
@@ -104,7 +105,10 @@ cd C:\Strata
 It reads the two files (nothing is downloaded) and writes about 17.5 GB to `C:\Strata-work`: a view of the model the engine
 reads, its pack and tokenizer, the draft layer (`--mtp on`; it makes answers faster and does not change them), an expert
 profile, and the **run config** `strata-qwen4-35b-a3b-ud-iq3_xxs-igpu.json`.
-This takes a while (mostly reading and writing on the disk). It is done once; later starts use the prepared files.
+On the test laptop this took about 2 minutes. It is done once; later starts use the prepared files.
+
+After this step the model file `...-00001-of-00002.gguf` (17.2 GB) is no longer used: you can delete it if you need the space.
+Keep `...-00002-of-00002.gguf`, which the model reads every time. You need file 1 again only to prepare once more.
 
 ## 8. Point the launcher at the run config
 
@@ -120,7 +124,8 @@ Everything else in `settings.ini` has working defaults and is explained in the f
 
 Double-click `C:\Strata\engine\sycl\windows\arc140t\launcher\Start-Strata.bat`.
 
-- A window opens and loads the model. The laptop can be slow while the model loads.
+- A window opens and loads the model; on the test laptop it was ready after about 35 seconds. The very first start can take
+  longer while the GPU code is compiled. The laptop can be slow while the model loads.
 - When it says the server is ready, open **http://127.0.0.1:8095/** in your browser and chat.
 - Other programs can use it as an OpenAI-compatible server at `http://127.0.0.1:8095/v1`.
 - **Close the window to stop the model** and free the memory.

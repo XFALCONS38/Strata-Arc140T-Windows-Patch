@@ -6,8 +6,8 @@
 >
 > **Why this fork exists:** upstream Strata does not yet run on Windows on the integrated **Intel Arc 140T** GPU of Core Ultra
 > 200H laptops. This patch adds that for Qwen4-35B-A3B (UD-IQ3_XXS), with all experts in GPU memory. Tested on one laptop only
-> (Core Ultra 7 255H, 32 GB RAM, Windows 11): 14.7 to 30.9 tokens/s depending on the task, with output identical to the
-> reference runs. The changes in this patch were written by Claude, an AI model made by Anthropic.
+> (Core Ultra 7 255H, 32 GB RAM, Windows 11): 15.5 to 32.3 tokens/s depending on the task (Intel driver 32.0.101.9150, the setup the install
+> guide produces), with output identical to the reference runs. The changes in this patch were written by Claude, an AI model made by Anthropic.
 >
 > **What the patch is** - everything else in this repository is upstream Strata, unchanged:
 > - The report, with setup, every measurement and how it was taken: [engine/sycl/windows/arc140t/README.md](engine/sycl/windows/arc140t/README.md)
