@@ -18,6 +18,9 @@
 > **Should work on:** Core Ultra 200H laptops with Arc 140T or Arc 130T graphics and 32 GB RAM (untested except the 255H).
 > **Will not work on:** laptops with 16 GB RAM. Other Intel GPUs are untested with these changes.
 >
+> **Maintenance:** none is promised; this is a snapshot provided as is. Reports can be sent privately through the Security tab and
+> may or may not be acted on.
+>
 > Branch `arc-140t` is based on Strata as of 9 December 2026. Everything below this box is the original Strata README,
 > unchanged: its install links, releases, tags and sponsor links belong to the original project.
 

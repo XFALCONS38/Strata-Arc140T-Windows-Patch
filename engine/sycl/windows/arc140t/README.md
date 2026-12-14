@@ -7,6 +7,9 @@ official project. The changes were written by Claude, an AI model made by Anthro
 Everything on this page was done and measured on one laptop (Core Ultra 7 255H, 32 GB) in December 2026, on Intel
 graphics driver 32.0.101.8860. Every number here comes from that laptop. Nothing on this page is copied from upstream Strata's measurements.
 The section "Built on upstream Strata" at the end lists what this patch uses from the original project.
+**Maintenance:** none is promised. This is a snapshot provided as is (MIT, no warranty). Problems can be reported privately through this
+repository's **Security** tab; reports may or may not be acted on.
+
 
 The engine changes are the commits listed below; this folder adds the launcher, the test scripts and this report.
 GitHub's compare view of this repository at `compare/7db50583baa0cb355bcb156cd51651260c771546...arc-140t` (the Strata version the
@@ -30,8 +33,8 @@ patch is based on against this branch) shows every changed line.
 | RAM | 32 GB LPDDR5X-7467 (31.4 GB usable), shared by CPU and GPU; 119 GB/s theoretical, 86-93 GB/s measured |
 | OS | Windows 11 |
 | Toolchain | Visual Studio 2022 Build Tools, Intel oneAPI DPC++ 2026.2, JIT build (no AOT target), engine shape `q4_lite` |
-| Model | Qwen4-35B-A3B UD-IQ3_XXS (Unsloth), with the PLE table of UD-Q4_K_XL shard 2; MTP draft layer `mtp-rt-iq4nl` |
-| Memory setting | Intel Graphics Software "Shared GPU Memory Override" at 77% (see Setup, step 3) |
+| Model | Qwen4-35B-A3B UD-IQ3_XXS (Unsloth), both of its files: file 1 the model, file 2 the PLE table. The draft layer is made from file 1. Nothing else is downloaded. |
+| Memory setting | Intel Graphics Software "Shared GPU Memory Override" at about 24 GB (the 77% position on 32 GB; see Setup, step 3) |
 
 Expert formats in this model file: layers 0-23 gate/up IQ3_XXS, down IQ3_S; layers 24-31 IQ4_XS / Q4_K; layers 32-39 IQ3_S / IQ4_XS.
 Shapes: hidden size 2048, expert size 512, 256 experts per layer, 8 active per token.
@@ -56,7 +59,7 @@ keep the plain kernels.
 3. **Shared GPU memory.** Windows lets an integrated GPU use about half of the RAM (the driver names it "Arc(TM) 140T GPU (16GB)"
    on 32 GB). The fast decode (`STRATA_VERIFY_NO_HOST=1`) needs every expert in the GPU's pool, and Windows counts the cache and
    the pinned mirror against that cap, so at the default ~16 GB the 17 GB IQ3_XXS model does not fit (wrong text or a lost
-   device). Set Intel Graphics Software's "Shared GPU Memory Override" to 77% (24.2 GB on 32 GB) and restart; then all 10,240
+   device). Set Intel Graphics Software's "Shared GPU Memory Override" to about 24 GB (on a 32 GB laptop: the slider's 77% position, 24.2 GB) and restart; then all 10,240
    experts are resident with `STRATA_UMA_HEADROOM_GIB=2`. The size SYCL reported after the change (21.7 GiB) is from an
    earlier session; its raw log was not kept.
    **Check this setting after every Intel graphics driver update.** On the test laptop, the update to driver 32.0.101.9150
@@ -248,7 +251,7 @@ Tested only on the system above. From the engine's device handling and memory ne
 | Lunar Lake (Arc 130V / 140V, Xe2) with 32 GB, Panther Lake | Different GPU generation, different kernel path; untested on Windows |
 | Discrete Arc with less than ~17 GB of VRAM | The all-resident fast mode does not fit; untested |
 
-Requirements: Windows 11, 32 GB RAM, the shared GPU memory raised to about 77%, a recent Intel graphics driver and the oneAPI
+Requirements: Windows 11, 32 GB RAM, the shared GPU memory raised to about 24 GB, a recent Intel graphics driver and the oneAPI
 DPC++ runtime (the JIT build compiles the kernels on first use).
 
 ## Built on upstream Strata

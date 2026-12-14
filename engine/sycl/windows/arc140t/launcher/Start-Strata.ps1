@@ -90,18 +90,28 @@ if ($pot) {
 $j.args = @($a)
 
 # ---- MTP, thinking, sampling ----
+# igpu_qwen4.py --mtp on puts the draft layer into the engine arguments (--mtp <folder>); the server wants it as qwen4_mtp instead
+$mi = $a.IndexOf('--mtp')
+if ($mi -ge 0) {
+    if (-not $j.qwen4_mtp) { $j | Add-Member -NotePropertyName qwen4_mtp -NotePropertyValue $a[$mi + 1] -Force }
+    $a.RemoveRange($mi, 2)
+    Remove-Arg '--spec'; Remove-Arg '--spec-min-p'      # the server adds both with the draft layer (qwen4_mtp_spec, default cutoff 0.5)
+    $j.args = @($a)
+}
 if (On 'mtp' 'on') {
-    if (-not $j.qwen4_mtp) { Fail "mtp = on, but the run config has no qwen4_mtp (draft layer). Set mtp = off or prepare the draft layer." }
+    if (-not $j.qwen4_mtp) { Fail "mtp = on, but the run config has no draft layer. Run igpu_qwen4.py again with --mtp on, or set mtp = off." }
     $j | Add-Member -NotePropertyName qwen4_mtp_mode -NotePropertyValue "on" -Force
     $j | Add-Member -NotePropertyName qwen4_mtp_spec -NotePropertyValue ([int](Get-Opt 'spec' '3')) -Force
 } else {
     foreach ($k in 'qwen4_mtp', 'qwen4_mtp_mode', 'qwen4_mtp_spec') { $j.PSObject.Properties.Remove($k) }
 }
-$j.reasoning_effort = Get-Opt 'thinking' 'none'
-$j.sampling.temperature        = [double](Get-Opt 'temperature' '0.3')
-$j.sampling.top_p              = [double](Get-Opt 'top_p' '0.95')
-$j.sampling.top_k              = [int](Get-Opt 'top_k' '40')
-$j.sampling.repetition_penalty = [double](Get-Opt 'repetition_penalty' '1.05')
+$j | Add-Member -NotePropertyName reasoning_effort -NotePropertyValue (Get-Opt 'thinking' 'none') -Force
+if (-not $j.sampling) { $j | Add-Member -NotePropertyName sampling -NotePropertyValue ([pscustomobject]@{}) -Force }
+$j.sampling | Add-Member -NotePropertyName temperature        -NotePropertyValue ([double](Get-Opt 'temperature' '0.3')) -Force
+$j.sampling | Add-Member -NotePropertyName top_p              -NotePropertyValue ([double](Get-Opt 'top_p' '0.95')) -Force
+$j.sampling | Add-Member -NotePropertyName top_k              -NotePropertyValue ([int](Get-Opt 'top_k' '40')) -Force
+$j.sampling | Add-Member -NotePropertyName repetition_penalty -NotePropertyValue ([double](Get-Opt 'repetition_penalty' '1.05')) -Force
+if (-not $j.env) { $j | Add-Member -NotePropertyName env -NotePropertyValue ([pscustomobject]@{}) -Force }
 
 # ---- environment switches ----
 $env_ = $j.env
