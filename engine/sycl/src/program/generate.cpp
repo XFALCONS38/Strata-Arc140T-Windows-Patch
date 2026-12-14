@@ -4426,6 +4426,18 @@ int main(int argc, char **argv) try {
             const char* iv = std::getenv("STRATA_KV_GROW_INIT");
             strata::core::qsa_set_kv_elastic(on, iv != nullptr && std::atoll(iv) > 0 ? std::atoll(iv) : 16384);
             strata::core::ExpertCache::set_vmm(on);
+            // igpu-exp: STRATA_EXP_CACHE_VMM=1 - the expert cache as one Level Zero VMM range of 2 MiB physical chunks
+            // (no elastic K/V): the same bytes behind a coarser GPU mapping (--qwen4pool: 2 MiB chunks read the
+            // experts ~25% faster than one malloc_device arena on the Arc 140T)
+            if (!on && !o.vram_elastic) {
+                const char* xv = std::getenv("STRATA_EXP_CACHE_VMM");
+                if (xv != nullptr && xv[0] == '1') {
+                    const bool avail = strata::core::vmm_available();
+                    strata::core::ExpertCache::set_vmm(avail);
+                    std::fprintf(stderr, "strata generate: STRATA_EXP_CACHE_VMM: expert cache on %s\n",
+                                 avail ? "Level Zero VMM chunks" : "malloc_device (VMM is not available)");
+                }
+            }
         }
         if (DPCT_CHECK_ERROR(
                 sbuf = (void *)sycl::malloc_device(
