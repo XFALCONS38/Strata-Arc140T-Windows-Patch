@@ -1,0 +1,5 @@
+bench/out/
+bench/pots/
+bench/results.jsonl
+bench/kbench/*.exe
+bench/kbench/*.pdb

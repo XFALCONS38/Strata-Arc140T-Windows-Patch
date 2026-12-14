@@ -1,3 +1,26 @@
+> [!IMPORTANT]
+> **This repository is a small patch on top of Strata, not Strata itself.** Strata is the work of its maker,
+> [Niko1221](https://github.com/Niko1221/Strata): the engine, the app, the models and nearly every line in this repository are
+> theirs. This fork is unofficial and not affiliated with them. For Strata itself, its installers and releases, go to
+> [Niko1221/Strata](https://github.com/Niko1221/Strata).
+>
+> **Why this fork exists:** upstream Strata does not yet run on Windows on the integrated **Intel Arc 140T** GPU of Core Ultra
+> 200H laptops. This patch adds that for Qwen4-35B-A3B (UD-IQ3_XXS), with all experts in GPU memory. Tested on one laptop only
+> (Core Ultra 7 255H, 32 GB RAM, Windows 11): 14.7 to 30.9 tokens/s depending on the task, with output identical to the
+> reference runs. The changes in this patch were written by Claude, an AI model made by Anthropic.
+>
+> **What the patch is** - everything else in this repository is upstream Strata, unchanged:
+> - The report, with setup, every measurement and how it was taken: [engine/sycl/windows/arc140t/README.md](engine/sycl/windows/arc140t/README.md)
+> - The launcher, test scripts and raw results: [engine/sycl/windows/arc140t/](engine/sycl/windows/arc140t/)
+> - Every engine change, line by line: [the patch compared with the Strata version it is based on](../../compare/7db50583baa0cb355bcb156cd51651260c771546...arc-140t)
+> - A marked pointer in [docs/INTEL_ARC.md](docs/INTEL_ARC.md#windows-an-integrated-arc-140t-added-in-this-fork) and this box
+>
+> **Should work on:** Core Ultra 200H laptops with Arc 140T or Arc 130T graphics and 32 GB RAM (untested except the 255H).
+> **Will not work on:** laptops with 16 GB RAM. Other Intel GPUs are untested with these changes.
+>
+> Branch `arc-140t` is based on Strata as of 9 December 2026. Everything below this box is the original Strata README,
+> unchanged: its install links, releases, tags and sponsor links belong to the original project.
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="app/host/public/brand/strata-lockup-dark.svg">
