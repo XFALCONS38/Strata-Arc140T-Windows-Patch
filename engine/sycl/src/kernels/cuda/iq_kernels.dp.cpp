@@ -3007,7 +3007,7 @@ __dpct_inline__ void row_entries(const uint8_t* wr, const block_q8_1* x, int x_s
 
 constexpr int GU_ROWS = 8;     // rows per block (one warp each)
 
-template <int TG, int LN = kExpertLanes, bool ReuseIQ2XXS = false, bool FixedShape = false, bool KM = true>
+template <int TG, int LN = kExpertLanes, bool ReuseIQ2XXS = false, bool FixedShape = false, bool KM = true, int WG = 256>
 __dpct_inline__ void native_gu_kernel(
     const unsigned long long *__restrict__ grp_ptr,
     const int32_t *__restrict__ grp_start, const int32_t *__restrict__ n_groups,
@@ -3035,7 +3035,7 @@ __dpct_inline__ void native_gu_kernel(
 #endif
     const int rib = item_ct1.get_local_id(2) / LN,
               sub = item_ct1.get_local_id(2) % LN;
-    const int row = item_ct1.get_group(2) * (256 / LN) + rib; // 0 .. 2*n_ff
+    const int row = item_ct1.get_group(2) * (WG / LN) + rib; // 0 .. 2*n_ff (igpu-exp: WG threads per work-group, default 256)
     const int64_t ff = FixedShape ? 640 : L.n_ff;
     if (row >= 2 * ff) return;
     const bool is_up = row >= ff;
@@ -3289,7 +3289,7 @@ __dpct_inline__ void swiglu_entries_kernel(const float *__restrict__ gate,
     h[i] = (g / (1.0f + sycl::native::exp(-g))) * up[i];
 }
 
-template <int TD, int LN = kExpertLanes, bool KM = true, bool Q2_WORD_EXPAND = false>
+template <int TD, int LN = kExpertLanes, bool KM = true, bool Q2_WORD_EXPAND = false, int WG = 256>
 __dpct_inline__ void native_down_kernel(
     const unsigned long long *__restrict__ grp_ptr,
     const int32_t *__restrict__ grp_start, const int32_t *__restrict__ n_groups,
@@ -3300,7 +3300,7 @@ __dpct_inline__ void native_down_kernel(
     const int ng = *n_groups;   // #363: the group stride, as native_gu_kernel
     const int rib = item_ct1.get_local_id(2) / LN,
               sub = item_ct1.get_local_id(2) % LN;
-    const int r = item_ct1.get_group(2) * (256 / LN) + rib;
+    const int r = item_ct1.get_group(2) * (WG / LN) + rib;   // igpu-exp: WG threads per work-group, default 256
     if (r >= L.n_embd) return;
     const size_t off = L.down_off + (size_t) r * L.d_row;
     const int nb = (int) (L.n_ff / Fmt<TD>::qk), hb = (int) (L.n_ff / 32);
@@ -6686,13 +6686,24 @@ void launch_gu_port(unsigned groups, dpct::queue_ptr s, const unsigned long long
         }
     }
 #endif
-    constexpr int ROWS = 256 / LN;
-    const unsigned gx = (unsigned) ((2 * L.n_ff + ROWS - 1) / ROWS);
-    strata::kprof::kp(s, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class native_gu_port, dpct_kernel_scalar<TG>, dpct_kernel_scalar<LN>, dpct_kernel_scalar<KM>>>(
-        sycl::nd_range<3>(sycl::range<3>(1, groups, (size_t) gx * 256), sycl::range<3>(1, 1, 256)),
-        [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(32)]] {
-            native_gu_kernel<TG, LN, false, false, KM>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
-        });
+    // igpu-exp: STRATA_EXP_WG_GU=64|128 - smaller work-groups (WG / LN rows each, the same LN lanes per row: the same
+    // sums, bit for bit), more of them in flight to hide the memory latency of cold expert reads
+    static const int wg_gu = [] { const char* v = std::getenv("STRATA_EXP_WG_GU"); const int n = v ? std::atoi(v) : 256; return (n == 64 || n == 128) ? n : 256; }();
+    auto go = [&](auto wgc) {
+        constexpr int WG = decltype(wgc)::value;
+        constexpr int ROWS = WG / LN;
+        const unsigned gx = (unsigned) ((2 * L.n_ff + ROWS - 1) / ROWS);
+        strata::kprof::kp(s, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class native_gu_port, dpct_kernel_scalar<TG>, dpct_kernel_scalar<LN>, dpct_kernel_scalar<KM>, dpct_kernel_scalar<WG>>>(
+            sycl::nd_range<3>(sycl::range<3>(1, groups, (size_t) gx * WG), sycl::range<3>(1, 1, WG)),
+            [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(32)]] {
+                native_gu_kernel<TG, LN, false, false, KM, WG>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+            });
+    };
+    if constexpr (LN <= 16) {
+        if (wg_gu == 64) { go(std::integral_constant<int, 64>{}); return; }
+        if (wg_gu == 128) { go(std::integral_constant<int, 128>{}); return; }
+    }
+    go(std::integral_constant<int, 256>{});
 }
 // STRATA_KQ_SPLIT=0 (or native_expert_set_kq_split(false)): the K-quant / Q5_1 / Q8_0 lane kernels without the
 // multi-entry split (one weight read per entry, as before); the outputs are the same bits either way
@@ -6730,13 +6741,23 @@ void launch_down_port(unsigned groups, dpct::queue_ptr s, const unsigned long lo
                       const int32_t *n_groups, const int32_t *ent_dst, const block_q8_1 *hq,
                       const NativeExpertLayout &L, float *out) {
     if (launch_down_fast<TD, LN>(groups, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out)) return;   // STRATA_IQ_DECODE_FAST=1
-    constexpr int ROWS = 256 / LN;
-    const unsigned gx = (unsigned) ((L.n_embd + ROWS - 1) / ROWS);
-    strata::kprof::kp(s, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class native_down_port, dpct_kernel_scalar<TD>, dpct_kernel_scalar<LN>, dpct_kernel_scalar<KM>>>(
-        sycl::nd_range<3>(sycl::range<3>(1, groups, (size_t) gx * 256), sycl::range<3>(1, 1, 256)),
-        [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(32)]] {
-            native_down_kernel<TD, LN, KM>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
-        });
+    // igpu-exp: STRATA_EXP_WG_DOWN=64|128 - as STRATA_EXP_WG_GU, for the down rows (bit-exact)
+    static const int wg_dn = [] { const char* v = std::getenv("STRATA_EXP_WG_DOWN"); const int n = v ? std::atoi(v) : 256; return (n == 64 || n == 128) ? n : 256; }();
+    auto go = [&](auto wgc) {
+        constexpr int WG = decltype(wgc)::value;
+        constexpr int ROWS = WG / LN;
+        const unsigned gx = (unsigned) ((L.n_embd + ROWS - 1) / ROWS);
+        strata::kprof::kp(s, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class native_down_port, dpct_kernel_scalar<TD>, dpct_kernel_scalar<LN>, dpct_kernel_scalar<KM>, dpct_kernel_scalar<WG>>>(
+            sycl::nd_range<3>(sycl::range<3>(1, groups, (size_t) gx * WG), sycl::range<3>(1, 1, WG)),
+            [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(32)]] {
+                native_down_kernel<TD, LN, KM, false, WG>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+            });
+    };
+    if constexpr (LN <= 16) {
+        if (wg_dn == 64) { go(std::integral_constant<int, 64>{}); return; }
+        if (wg_dn == 128) { go(std::integral_constant<int, 128>{}); return; }
+    }
+    go(std::integral_constant<int, 256>{});
 }
 
 void launch_down_q2_word_expand(unsigned groups, dpct::queue_ptr s, const unsigned long long *grp_ptr,
