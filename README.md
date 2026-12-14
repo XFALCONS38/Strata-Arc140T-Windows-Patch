@@ -1,11 +1,13 @@
 > [!IMPORTANT]
+> ### Strata patch: Qwen4-35B-A3B only, on the integrated Intel Arc 140T GPU (Windows)
+>
 > **This repository is a small patch on top of Strata, not Strata itself.** Strata is the work of its maker,
 > [Niko1221](https://github.com/Niko1221/Strata): the engine, the app, the models and nearly every line in this repository are
 > theirs. This fork is unofficial and not affiliated with them. For Strata itself, its installers and releases, go to
 > [Niko1221/Strata](https://github.com/Niko1221/Strata).
 >
 > **Why this fork exists:** upstream Strata does not yet run on Windows on the integrated **Intel Arc 140T** GPU of Core Ultra
-> 200H laptops. This patch adds that for Qwen4-35B-A3B (UD-IQ3_XXS), with all experts in GPU memory. Tested on one laptop only
+> 200H laptops. This patch adds that for **one model only: Qwen4-35B-A3B, in the UD-IQ3_XXS quantization**, with all experts in GPU memory. Tested on one laptop only
 > (Core Ultra 7 255H, 32 GB RAM, Windows 11): 15.5 to 32.3 tokens/s depending on the task (Intel driver 32.0.101.9150, the setup the install
 > guide produces), with output identical to the reference runs. The changes in this patch were written by Claude, an AI model made by Anthropic.
 >
@@ -18,6 +20,10 @@
 >
 > **Should work on:** Core Ultra 200H laptops with Arc 140T or Arc 130T graphics and 32 GB RAM (untested except the 255H).
 > **Will not work on:** laptops with 16 GB RAM. Other Intel GPUs are untested with these changes.
+>
+> **Models:** only Qwen4-35B-A3B UD-IQ3_XXS. The ready-made engine is built for this model's shape, and the preparation script
+> and launcher are written for it. Other Strata models, and other quantizations of this model, are not supported by this patch
+> and were not tested on this GPU.
 >
 > **Maintenance:** none is promised; this is a snapshot provided as is. Reports can be sent privately through the Security tab and
 > may or may not be acted on.

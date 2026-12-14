@@ -206,7 +206,7 @@ RAM. On both Linux (#6448) and Windows (#4712) the engine plans such a GPU as on
 ### Windows: an integrated Arc 140T (added in this fork)
 
 > **Not part of upstream Strata.** This subsection was added by an unofficial patch (branch `arc-140t`) on top of Strata.
-> Windows support for the integrated Arc 140T of Core Ultra 200H laptops, the changes, setup and all measurements are in
+> Windows support for the integrated Arc 140T of Core Ultra 200H laptops, for Qwen4-35B-A3B (UD-IQ3_XXS) only, the changes, setup and all measurements are in
 > [engine/sycl/windows/arc140t/README.md](../engine/sycl/windows/arc140t/README.md).
 
 ## Windows

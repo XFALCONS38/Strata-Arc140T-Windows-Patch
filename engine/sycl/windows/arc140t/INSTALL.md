@@ -1,6 +1,7 @@
-# Install and run: Strata on an Intel Arc 140T laptop (Windows)
+# Install and run: Qwen4-35B-A3B on an Intel Arc 140T laptop with Strata (Windows)
 
-Step by step, from an empty laptop to a running model. This is an unofficial patch on top of
+Step by step, from an empty laptop to a running model. **This works for one model only: Qwen4-35B-A3B, UD-IQ3_XXS** (step 6);
+other models are not supported by this patch. This is an unofficial patch on top of
 [Strata](https://github.com/Niko1221/Strata); see [README.md](README.md) for what it changes and what was measured.
 
 > **Tested:** this guide was followed step by step on the test laptop (Intel driver 32.0.101.9150), in fresh folders from step 3
@@ -15,6 +16,7 @@ Step by step, from an empty laptop to a running model. This is an unofficial pat
 | Memory | **32 GB** of RAM. 16 GB is not enough: the model alone is about 17 GB. |
 | System | Windows 11, 64-bit. |
 | Disk | About **50 GB** free: 28.7 GB of downloads, 17.5 GB of prepared files, the rest for the tools. |
+| Model | Only Qwen4-35B-A3B UD-IQ3_XXS, the two files in step 6. |
 | Internet | Only for the downloads in steps 2 to 7. Running the model needs none. |
 
 ## 1. Graphics driver and the GPU memory setting

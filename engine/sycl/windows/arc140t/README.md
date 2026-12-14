@@ -1,7 +1,8 @@
-# Strata on an integrated Intel Arc 140T (Windows): Qwen4-35B-A3B
+# Strata on an integrated Intel Arc 140T (Windows): Qwen4-35B-A3B only
 
 This page describes an unofficial patch on top of [Strata](https://github.com/Niko1221/Strata), the work of its maker Niko1221.
-The patch adds Windows support for the integrated Intel Arc 140T GPU; everything else is upstream Strata. It is not part of the
+The patch adds Windows support for the integrated Intel Arc 140T GPU for one model only, Qwen4-35B-A3B in the UD-IQ3_XXS
+quantization; everything else is upstream Strata. It is not part of the
 official project. The changes were written by Claude, an AI model made by Anthropic.
 
 Everything on this page was done and measured on one laptop (Core Ultra 7 255H, 32 GB) in December 2026. The patch was
@@ -309,7 +310,11 @@ Tested only on the system above. From the engine's device handling and memory ne
 | Discrete Arc with less than ~17 GB of VRAM | The all-resident fast mode does not fit; untested |
 
 Requirements: Windows 11, 32 GB RAM, the shared GPU memory raised to about 24 GB, a recent Intel graphics driver and the oneAPI
-DPC++ runtime (the JIT build compiles the kernels on first use).
+DPC++ runtime (the ready-made engine carries it; the JIT build compiles the kernels on first use).
+
+**Models:** only Qwen4-35B-A3B UD-IQ3_XXS. The engine is built for this model's shape (`q4_lite`), `igpu_qwen4.py` prepares only
+this model, and the launcher expects its run config. Other Strata models, and other quantizations of this model, are not
+supported by this patch and were not tested on this GPU.
 
 ## Built on upstream Strata
 
