@@ -2378,7 +2378,7 @@ void gdn_commit_state_multi(float* state, const float* h, int C, const float* ga
 void gdn_step_norm_qkreg(float* state, const float* h, int conv_channels, const float* gate, const float* beta,
                          const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok,
                          const int32_t* n_keep, void* stream, int t_out_begin, void* xq_out);
-// STRATA_GDN_SG16: 1 = the 16-lane GDN decode kernel, 0 = the 32-lane one; unset = 16 lanes on the Arc 130T / 140T only
+// STRATA_GDN_SG16=1: the 16-lane GDN decode kernel (opt-in: not bitwise, no faster on an Arc 140T); unset or 0: the 32-lane one
 static bool gdn_sg16_on(void* stream) {
     static const bool on = [stream] {
         const char* v = std::getenv("STRATA_GDN_SG16");
