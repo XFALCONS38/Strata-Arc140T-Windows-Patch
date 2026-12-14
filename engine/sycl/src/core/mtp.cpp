@@ -128,7 +128,11 @@ bool mapped(size_t bytes, void **h, void **d) try {
     migrated code and was removed or replaced with 0. You may need to check the
     migrated code.
     */
-    if (DPCT_CHECK_ERROR(*h = strata::host_malloc_polled(
+    // igpu-exp: STRATA_EXP_MTP_CACHED=1 - ordinary cached host USM.  On this iGPU a kernel touching uncached host memory
+    // slows every later kernel (uc_probe.hpp); the host's draft poll still ends at the latest when the queue drains.
+    static const bool exp_cached = [] { const char* v = std::getenv("STRATA_EXP_MTP_CACHED"); return v && v[0] == '1'; }();
+    if (DPCT_CHECK_ERROR(*h = exp_cached ? sycl::malloc_host(bytes, dpct::get_in_order_queue())
+                                         : strata::host_malloc_polled(
                              bytes, dpct::get_in_order_queue())) !=
         0 || *h == nullptr) return false;   // the host polls what the draft steps write: uncached host memory (sycl_queue.hpp)
     std::memset(*h, 0, bytes);
