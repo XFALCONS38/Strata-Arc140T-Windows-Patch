@@ -2209,8 +2209,25 @@ static void record_verify_sycl_exception(const char *what, int dev, const sycl::
     if (lost) err += std::string(" -- ") + strata::device_lost_hint();
 }
 
+// STRATA_EXP_LAYER_PROFILE=1 (igpu-exp, a measurement): per-layer sums of the expert stage (stamps 19 -> 20) and of the
+// whole layer (0 -> 24) over the profiled windows, printed by expert_replay_report
+static double g_exp_layer_ns[512], g_tot_layer_ns[512];
+static long long g_exp_layer_windows = 0;
+
 std::string Verifier::expert_replay_report() {
-    if (!env_on("STRATA_EXP_EXPERT_REPLAY") || g_ == nullptr || plan_ == nullptr || ss_ == nullptr) return std::string();
+    std::string lp;
+    if (env_on("STRATA_EXP_LAYER_PROFILE") && g_exp_layer_windows > 0 && g_ != nullptr) {
+        char b[96];
+        std::snprintf(b, sizeof b, "per layer over %lld windows, ms experts/layer:", g_exp_layer_windows);
+        lp = b;
+        for (int64_t l = 0; l < g_->n_layers && l < 512; ++l) {
+            std::snprintf(b, sizeof b, " %lld:%.3f/%.3f", (long long) l, g_exp_layer_ns[l] / 1e6 / (double) g_exp_layer_windows,
+                          g_tot_layer_ns[l] / 1e6 / (double) g_exp_layer_windows);
+            lp += b;
+        }
+    }
+    if (!env_on("STRATA_EXP_EXPERT_REPLAY") || g_ == nullptr || plan_ == nullptr || ss_ == nullptr) return lp;
+    if (!lp.empty()) lp += "\n                         ";
     const auto& lay = strata::kernels::cpu::expert_layout();
     if (!lay.native) return "expert replay: not a native pack";
     const ModelGeometry& g = *g_;
@@ -2266,7 +2283,7 @@ std::string Verifier::expert_replay_report() {
                   "expert replay (layer %lld, %d groups, cap %lld, %.2f MB): cold %.1f us (an empty kernel's submit+wait "
                   "%.1f us), warm %.1f us per call back to back = %.1f GB/s",
                   (long long) l, groups, (long long) cap, mb, med(cold), med(empty), med(warm), mb * 1e3 / std::max(1e-9, med(warm)));
-    return buf;
+    return lp + buf;
 }
 
 std::string Verifier::profile_report() {
@@ -2767,6 +2784,7 @@ void Verifier::accumulate_profile(const unsigned long long* stamps) {
             prev = x;
         }
         if (l + 1 < le_) prof_sum_[kind][25] += gap(at(l + 1, 0), at(l, 24));
+        if (l < 512) { g_exp_layer_ns[l] += gap(at(l, 20), at(l, 19)); g_tot_layer_ns[l] += gap(at(l + 1 < le_ ? l + 1 : l, l + 1 < le_ ? 0 : 24), at(l, 0)); }
         const double dn = gap(at(l, 27), at(l, 0)), dd = gap(at(l, 28), at(l, 27)), du = gap(at(l, 1), at(l, 28));
         if (dn > 0 && dd > 0 && du > 0) {   // the split exists: show it split, not twice
             prof_sum_[kind][27] += dn;      // hc-read0: norm
@@ -2777,6 +2795,7 @@ void Verifier::accumulate_profile(const unsigned long long* stamps) {
     }
     if (le_ == L) prof_sum_[0][26] += gap(at(L, 1), at(L, 0));
     ++prof_windows_;
+    ++g_exp_layer_windows;
 }
 
 bool Verifier::run(int T, const int32_t *tokens, int64_t pos0, PoolMultiFn pool,
