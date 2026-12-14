@@ -1094,6 +1094,25 @@ GGUF_SPEC_MIN_P = "0.5"                                      # `--spec-min-p` wi
 GGUF_SPEC_DEFAULT_K = 3
 
 
+MTP_MIN_P_CONFIG_KEY = "qwen4_mtp_min_p"                      # the run config's draft cutoff: a number in (0, 1) replaces --spec-min-p 0.5; 0 or "off" drops the flag (the engine's own default)
+
+
+def with_mtp_min_p(args: list[str], value) -> list[str]:
+    """The arguments with the draft cutoff the run config names (MTP_MIN_P_CONFIG_KEY), or unchanged when it names none or names a bad value."""
+    if value is None or isinstance(value, bool):
+        return args
+    off = (isinstance(value, str) and value.strip().lower() in ("off", "none", "0")) or (isinstance(value, (int, float)) and value == 0)
+    if not off and not (isinstance(value, (int, float)) and 0 < value < 1):
+        return args
+    out = list(args)
+    while "--spec-min-p" in out:
+        i = out.index("--spec-min-p")
+        del out[i:i + 2]
+    if not off and "--mtp" in out:
+        out += ["--spec-min-p", repr(float(value))]
+    return out
+
+
 def gguf_spec_args(k=None) -> list[str]:
     """The speculative flags of the GGUF build with the drafter: `--spec K --spec-min-p 0.5`."""
     return ["--spec", str(int(k) if k else GGUF_SPEC_DEFAULT_K), "--spec-min-p", GGUF_SPEC_MIN_P]
