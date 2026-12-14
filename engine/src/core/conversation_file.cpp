@@ -1225,12 +1225,12 @@ bool session_save_checkpoints(const std::vector<ConversationCheckpoint>& chain, 
                               std::vector<ConversationCheckpoint>& out, std::string& why) {
     out.clear();
     const ConversationCheckpoint* deepest = session_deepest_checkpoint(chain);
-    // igpu-exp (STRATA_EXP_SESSION_ROOT, default on; =0 off): also keep the shallowest checkpoint - the root at the end
-    // of the system prompt - so a file restored after a restart serves a NEW chat of the same client, not only the
-    // saved chat's next turn (the "stock pot").
+    // Arc 140T patch (STRATA_EXP_SESSION_ROOT=1, off by default): also keep the shallowest checkpoint - the root at the
+    // end of the system prompt - so a file restored after a restart serves a NEW chat of the same client, not only the
+    // saved chat's next turn (the "stock pot").  Off, the save is upstream's: the deepest checkpoint only.
     static const bool keep_root = [] {
         const char* e = std::getenv("STRATA_EXP_SESSION_ROOT");
-        return !(e && e[0] == '0');
+        return e && e[0] == '1';
     }();
     const ConversationCheckpoint* root = nullptr;
     if (keep_root)

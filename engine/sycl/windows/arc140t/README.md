@@ -80,7 +80,7 @@ Two environment settings in the run config are needed on this GPU: `STRATA_ONE_T
 | 537052e63, a8b75ced3 | `STRATA_EXP_MTP_CACHED`, `STRATA_EXP_MTP_EAGER` (the latter makes `STRATA_KPROF` time the draft kernels) | off |
 | c0fae7f78 | `STRATA_EXP_CACHE_VMM` (expert cache in Level Zero VMM 2 MiB chunks) | off |
 | 1c4bd6e96 | `STRATA_EXP_WG_GU` / `STRATA_EXP_WG_DOWN` (64/128-thread expert work-groups) | off |
-| 703a84bcc | `STRATA_EXP_ROOT_SYSTEM`, `STRATA_EXP_SESSION_ROOT` (system prompt reuse, see below) | on |
+| 703a84bcc | `STRATA_EXP_ROOT_SYSTEM`, `STRATA_EXP_SESSION_ROOT` (system prompt reuse, see below) | off (the launcher sets them) |
 
 ## How the patch works, from start to finish
 
@@ -95,9 +95,9 @@ Two environment settings in the run config are needed on this GPU: `STRATA_ONE_T
    never waits on the CPU (`STRATA_VERIFY_NO_HOST=1`).
 5. **Launcher.** `Start-Strata.ps1` reads `settings.ini`, checks every value, writes `<run config>.launcher.json` and starts
    upstream's server (`terminal/serve/server.py`) with it. It never changes the run config itself.
-6. **Prompt reuse.** `STRATA_EXP_ROOT_SYSTEM` (engine, on by default) moves upstream's in-memory system-prompt checkpoint past
+6. **Prompt reuse.** `STRATA_EXP_ROOT_SYSTEM` (engine, off by default; the launcher turns it on) moves upstream's in-memory system-prompt checkpoint past
    Qwen4's own leading system turn, so a new chat with the same system prompt reuses it instead of reading it again.
-7. **Saved session (optional).** `STRATA_EXP_SESSION_ROOT` (engine, on by default) makes upstream's session save (the
+7. **Saved session (optional).** `STRATA_EXP_SESSION_ROOT` (engine, off by default) makes upstream's session save (the
    `/slots/0?action=save` endpoint) also keep that system-prompt checkpoint. The launcher uses it only when `stock_pot = on`.
 
 Everything else (the server, the app, the drafters, the formats, the prompt cache, the session files, the update mechanism) is
@@ -230,7 +230,7 @@ upstream.
 | Loading a saved session | The engine reads a file from disk at start. | Only from the `pots` folder above. Upstream's server rejects unsafe file names, and the engine checks the file's format, checksum and model fingerprint before using it. A file that does not match is renamed `stockpot.bin.old`, not loaded. |
 | Network | The run config from `igpu_qwen4.py` listens on `127.0.0.1` (this PC only). | The launcher refuses to start if a run config is changed to listen on the network without an `api_key`. With a key, the launcher sends it on its own calls. The test scripts always use `127.0.0.1`. |
 | Save/load endpoint | `/slots/0?action=save` and `?action=restore` exist only when a save folder is set, i.e. only with `stock_pot = on` or in the test scripts. | On this PC only by default; with a network host it requires the API key (upstream's rule for every `POST`). |
-| In-memory prompt reuse (`STRATA_EXP_ROOT_SYSTEM`) | Keeps the processed system prompt in memory between chats. Nothing is written to disk. | Same as upstream's prompt cache: gone when the server stops. If the server is shared with other people over the network, one client could tell from the response time whether a system prompt is already cached. `STRATA_EXP_ROOT_SYSTEM=0` turns it off. |
+| In-memory prompt reuse (`STRATA_EXP_ROOT_SYSTEM`) | Keeps the processed system prompt in memory between chats. Nothing is written to disk. | Same as upstream's prompt cache: gone when the server stops. If the server is shared with other people over the network, one client could tell from the response time whether a system prompt is already cached. `reuse_system_prompt = off` in `settings.ini` turns it off. |
 | Downloads | None. The launcher, `igpu_qwen4.py`, the test scripts and the benchmark make no internet connection. | - |
 | Scripts | `Start-Strata.bat` runs `Start-Strata.ps1` with PowerShell's script policy bypassed for that one script. | Read the script before running it; it is short and commented. |
 | Logs | `pots/stockpot.log` records when a session was saved or loaded, with the server's reply (token counts, file name). | No conversation text is logged. |
