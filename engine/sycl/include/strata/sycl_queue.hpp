@@ -261,6 +261,19 @@ inline bool bm_default_on(const char* name, const sycl::device& d, bool bm_defau
     if (v != nullptr && v[0] != '\0') return v[0] != '0';
     return bm_default && intel_gpu_gen(d) == IntelGpuGen::Battlemage;
 }
+// igpu-exp: STRATA_EXP_BM_PATHS=name[,name...] (off by default) opens single Battlemage-only kernel paths on another
+// GPU, without moving the whole device to the Battlemage kernels (STRATA_INTEL_GEN=battlemage does that):
+//   gurow   - the IQ3_XXS / IQ2_S gate/up two-row reuse (SIMD16, no XMX)
+//   grreuse - the fused GR normalized-activation / low-rank SiLU reuse
+//   grf32   - the fused GR f32 register path
+// The paths compute the same values as on Battlemage; whether they are exact here is measured, not assumed.
+inline bool exp_bm_path(const char* name) {
+    static const std::string list = [] {
+        const char* e = std::getenv("STRATA_EXP_BM_PATHS");
+        return std::string(",") + (e ? e : "") + ",";
+    }();
+    return list.size() > 2 && list.find(std::string(",") + name + ",") != std::string::npos;
+}
 }  // namespace strata
 
 #include <cstdint>

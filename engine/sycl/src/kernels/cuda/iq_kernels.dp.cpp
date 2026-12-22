@@ -2703,6 +2703,90 @@ template <> struct Multi<18> {   // iq3_xxs
     }
 };
 
+// STRATA_EXP_NIB4 (strata/kernels/nib4.hpp): IQ3_XXS / IQ3_S rows kept as 4-bit codes.  Fmt / Multi below are Fmt<18> /
+// Multi<18> (KIND 0) and Fmt<21> / Multi<21> (KIND 1) with the weights read from the codes instead of the grids: the same
+// int8 weights, the same integer chain and float tail, so the production kernels (native_gu_kernel, native_down_kernel,
+// row_entries, lanes_sum) give the same bits.  W, the row width, is the compiled geometry's (n_embd for gate/up, n_ff
+// for down).
+constexpr int64_t kNib4Embd = strata::core::kCompiledGeometry.n_embd, kNib4Ff = strata::core::kCompiledGeometry.n_ff;
+template <int KIND>
+__dpct_inline__ int nib4_dec4(uint32_t q) {   // four codes (one per byte: level | sign << 3) -> four signed weights
+    const uint32_t m = q & 0x07070707u, s = (q >> 3) & 0x01010101u;
+    uint32_t v;
+    if constexpr (KIND == 0) {   // IQ3_XXS: 4, 12, ..., 52, 62 (level 7 is 62, not 60)
+        const uint32_t t = (m & (m >> 1) & (m >> 2)) & 0x01010101u;
+        v = (m << 3) + 0x04040404u + (t << 1);
+    } else {                     // IQ3_S: 1, 3, ..., 15
+        v = (m << 1) + 0x01010101u;
+    }
+    return (int) ((v ^ (s * 0xFFu)) + s);
+}
+// item k = kbx * 8 + iqs / 2 of the row at `row`: its 8 weight words, the integer scale (Multi's m.a) and the block's d
+template <int KIND, int64_t W>
+__dpct_inline__ void nib4_load(const uint8_t* row, int kbx, int iqs, int* w, int& a, float& d) {
+    constexpr int CODES = (int) (W / 32 * 16), SCALES = (int) (W / 64);
+    const int k = kbx * 8 + iqs / 2;
+    const sycl::uint4 q = *(const sycl::uint4*) (row + 16 * k);
+    const uint32_t sb = row[CODES + (k >> 1)];
+    const int nib = (int) ((k & 1) ? (sb >> 4) : (sb & 15u));
+    a = KIND == 0 ? nib : 1 + 2 * nib;
+    const sycl::half dh = *(const sycl::half*) (row + CODES + SCALES + 2 * kbx);
+    d = sycl::vec<sycl::half, 1>(dh).convert<float, sycl::rounding_mode::automatic>()[0];
+    const uint32_t ws[4] = {q.x(), q.y(), q.z(), q.w()};
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        w[2 * j] = nib4_dec4<KIND>(ws[j] & 0x0F0F0F0Fu);
+        w[2 * j + 1] = nib4_dec4<KIND>((ws[j] >> 4) & 0x0F0F0F0Fu);
+    }
+}
+template <int KIND, int64_t W> struct Nib4Fmt { static constexpr int qk = 256, ipb = 8, step = 2;
+    // vec_dot_iq3_xxs_q8_1 (KIND 0) / vec_dot_iq3_s_q8_1 (KIND 1)'s arithmetic
+    static float dot(const void* v, const block_q8_1* bq8_1, int kbx, int iqs) {
+        int w[8], ls;
+        float dh;
+        nib4_load<KIND, W>((const uint8_t*) v, kbx, iqs, w, ls, dh);
+        int sumi = 0;
+#pragma unroll
+        for (int l0 = 0; l0 < 8; l0 += 2) {
+            const int u0 = get_int_b4(bq8_1[iqs / 2].qs, l0 + 0);
+            const int u1 = get_int_b4(bq8_1[iqs / 2].qs, l0 + 1);
+            sumi = ggml_cuda_dp4a(w[l0], u0, sumi);
+            sumi = ggml_cuda_dp4a(w[l0 + 1], u1, sumi);
+        }
+        if constexpr (KIND == 0) sumi = (ls * sumi + sumi / 2) / 2;
+        else sumi *= ls;
+        const float d = dh * bq8_1[iqs / 2].ds[0];
+        return d * sumi;
+    } };
+template<> struct Fmt<10118> : Nib4Fmt<0, kNib4Embd> {};
+template<> struct Fmt<10121> : Nib4Fmt<1, kNib4Embd> {};
+template<> struct Fmt<10221> : Nib4Fmt<1, kNib4Ff> {};
+template <int KIND, int64_t W> struct Nib4Multi {   // Multi<18> / Multi<21>'s acts and finish
+    static constexpr bool has = true; static constexpr int NW = 8;
+    __dpct_inline__ static void prep(const void* vbq, int kbx, int iqs, MultiW& m, const void* = nullptr) {
+        nib4_load<KIND, W>((const uint8_t*) vbq, kbx, iqs, m.w, m.a, m.d);
+    }
+    __dpct_inline__ static void acts(const block_q8_1* y, int iqs, int* u, float& ds) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) u[j] = get_int_b4(y[iqs / 2].qs, j);
+        ds = y[iqs / 2].ds[0];
+    }
+    __dpct_inline__ static float finish(int s0, int s1, const MultiW& m, float ds) {
+        if constexpr (KIND == 0) {
+            const int sumi = s0 + s1;
+            return m.d * ds * (float) ((m.a * sumi + sumi / 2) / 2);
+        } else {
+            return m.d * ds * (float) ((s0 + s1) * m.a);
+        }
+    }
+};
+template <> struct Multi<10118> : Nib4Multi<0, kNib4Embd> {};
+template <> struct Multi<10121> : Nib4Multi<1, kNib4Embd> {};
+template <> struct Multi<10221> : Nib4Multi<1, kNib4Ff> {};
+// the converted types run in 16-wide sub-groups at 16 lanes a row or fewer: the same lanes_sum, faster on the Arc 140T
+// (kbench3: 4-bit LN16 SG16 against SG32, same bits)
+template <int T, int LN> inline constexpr int kNibSG = ((T == 10118 || T == 10121 || T == 10221) && LN <= 16) ? 16 : 32;
+
 template <bool PackedSigns> struct IQ2SMulti {   // iq2_s
     static constexpr bool has = true; static constexpr int NW = 8;
     __dpct_inline__ static void prep(const void* vbq, int kbx, int iqs, MultiW& m, const void* grid = nullptr) {
@@ -3049,6 +3133,49 @@ __dpct_inline__ void native_gu_kernel(
         const float sc = has_tail ? ((const float*) (blob + L.tail_off))[is_up ? 1 : 0] : 1.0f;
         const int e0 = grp_start[g], e1 = grp_start[g + 1];
         row_entries<TG, LN, ReuseIQ2XXS, FixedShape, KM>(wr, xq, xb, ent_tok, e0, e1, nb, sub, (is_up ? up : gate) + r, (size_t) ff, grid, has_tail, sc);
+    }
+}
+
+// igpu-exp: STRATA_EXP_GU_PERSIST=N - native_gu_kernel as N long-running work-groups (256 threads) that copy the
+// format's codebook grid into local memory once and then walk every (group, row block) of the call. The row work is
+// the same row_entries call with the same lanes, so every output is the same bits; only which work-group computes a
+// row changes. STRATA_GRID_SLM (compile time) copied the grid into each of ~1,200 short work-groups per call and lost;
+// here the copy is paid N times per call. kbench on the Arc 140T (IQ3_XXS rows): 30 -> 34 GB/s.
+template <int TG, int LN, bool KM>
+__dpct_inline__ void native_gu_kernel_persist(
+    const unsigned long long *__restrict__ grp_ptr,
+    const int32_t *__restrict__ grp_start, const int32_t *__restrict__ n_groups,
+    const int32_t *__restrict__ ent_tok, const block_q8_1 *__restrict__ xq,
+    NativeExpertLayout L, float *__restrict__ gate, float *__restrict__ up) {
+    auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
+    using GT = std::conditional_t<TG == 22, uint64_t, uint32_t>;
+    constexpr int GN = TG == 22 ? 1024 : TG == 21 ? 512 : 256;
+    auto& sg = *sycl::ext::oneapi::group_local_memory_for_overwrite<GT[GN]>(item_ct1.get_group());
+    for (int i = (int) item_ct1.get_local_id(2); i < GN; i += (int) item_ct1.get_local_range(2)) {
+        if constexpr (TG == 22) sg[i] = iq2s_grid[i];
+        else if constexpr (TG == 21) sg[i] = iq3s_grid[i];
+        else sg[i] = iq3xxs_grid[i];
+    }
+    item_ct1.barrier(sycl::access::fence_space::local_space);
+    const void* grid = &sg[0];
+    constexpr int ROWS = 256 / LN;
+    const int ng = *n_groups;
+    const int rib = item_ct1.get_local_id(2) / LN, sub = item_ct1.get_local_id(2) % LN;
+    const int64_t ff = L.n_ff;
+    const int gx = (int) ((2 * ff + ROWS - 1) / ROWS);
+    const int nb = (int) (L.n_embd / Fmt<TG>::qk), xb = (int) (L.n_embd / 32);
+    const bool has_tail = L.tail_off != 0;
+    const int total = ng * gx;
+    for (int t = (int) item_ct1.get_group(2); t < total; t += (int) item_ct1.get_group_range(2)) {
+        const int g = t / gx, row = (t - g * gx) * ROWS + rib;
+        if (row >= 2 * ff) continue;
+        const bool is_up = row >= ff;
+        const int r = is_up ? row - (int) ff : row;
+        const uint8_t* blob = (const uint8_t*) grp_ptr[g];
+        const uint8_t* wr = blob + (is_up ? L.up_off : 0) + (size_t) r * L.gu_row;
+        const float sc = has_tail ? ((const float*) (blob + L.tail_off))[is_up ? 1 : 0] : 1.0f;
+        row_entries<TG, LN, false, false, KM>(wr, xq, xb, ent_tok, grp_start[g], grp_start[g + 1], nb, sub,
+                                              (is_up ? up : gate) + r, (size_t) ff, grid, has_tail, sc);
     }
 }
 
@@ -6674,7 +6801,7 @@ void launch_gu_port(unsigned groups, dpct::queue_ptr s, const unsigned long long
     if constexpr ((TG == 22 || TG == 18) && LN == 8) {
         static const bool reuse = strata::bm_default_on(TG == 22 ? "STRATA_IQ2S_GU_ROW_REUSE" : "STRATA_IQ3XXS_GU_ROW_REUSE", s->get_device());
         if (reuse && !g_old_kernels && !g_split_multi &&
-            strata::intel_gpu_gen(s->get_device()) == strata::IntelGpuGen::Battlemage) {
+            (strata::intel_gpu_gen(s->get_device()) == strata::IntelGpuGen::Battlemage || strata::exp_bm_path("gurow"))) {
             static const bool note = [] {
                 std::fprintf(stderr, "strata: %s raw two-row GU reuse enabled (8 lanes, SIMD16)\n",
                              TG == 22 ? "IQ2_S" : "IQ3_XXS");
@@ -6686,6 +6813,23 @@ void launch_gu_port(unsigned groups, dpct::queue_ptr s, const unsigned long long
         }
     }
 #endif
+    // igpu-exp: STRATA_EXP_GU_PERSIST=N (off by default) - the IQ3_XXS / IQ3_S / IQ2_S gate/up rows as N long-running
+    // work-groups with the codebook grid in local memory (native_gu_kernel_persist: the same bits)
+    if constexpr ((TG == 18 || TG == 21 || TG == 22) && LN == 8) {
+        static const int persist = [] {
+            const char* v = std::getenv("STRATA_EXP_GU_PERSIST");
+            const int n = v ? std::atoi(v) : 0;
+            return n > 0 && n <= 4096 ? n : 0;
+        }();
+        if (persist > 0 && !g_old_kernels && !g_split_multi) {
+            strata::kprof::kp(s, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class native_gu_persist, dpct_kernel_scalar<TG>, dpct_kernel_scalar<KM>>>(
+                sycl::nd_range<3>(sycl::range<3>(1, 1, (size_t) persist * 256), sycl::range<3>(1, 1, 256)),
+                [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(32)]] {
+                    native_gu_kernel_persist<TG, LN, KM>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+                });
+            return;
+        }
+    }
     // igpu-exp: STRATA_EXP_WG_GU=64|128 - smaller work-groups (WG / LN rows each, the same LN lanes per row: the same
     // sums, bit for bit), more of them in flight to hide the memory latency of cold expert reads
     static const int wg_gu = [] { const char* v = std::getenv("STRATA_EXP_WG_GU"); const int n = v ? std::atoi(v) : 256; return (n == 64 || n == 128) ? n : 256; }();
@@ -6695,7 +6839,7 @@ void launch_gu_port(unsigned groups, dpct::queue_ptr s, const unsigned long long
         const unsigned gx = (unsigned) ((2 * L.n_ff + ROWS - 1) / ROWS);
         strata::kprof::kp(s, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class native_gu_port, dpct_kernel_scalar<TG>, dpct_kernel_scalar<LN>, dpct_kernel_scalar<KM>, dpct_kernel_scalar<WG>>>(
             sycl::nd_range<3>(sycl::range<3>(1, groups, (size_t) gx * WG), sycl::range<3>(1, 1, WG)),
-            [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(32)]] {
+            [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(kNibSG<TG, LN>)]] {   // STRATA_EXP_NIB4: 16 for the 4-bit types
                 native_gu_kernel<TG, LN, false, false, KM, WG>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
             });
     };
@@ -6749,7 +6893,7 @@ void launch_down_port(unsigned groups, dpct::queue_ptr s, const unsigned long lo
         const unsigned gx = (unsigned) ((L.n_embd + ROWS - 1) / ROWS);
         strata::kprof::kp(s, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class native_down_port, dpct_kernel_scalar<TD>, dpct_kernel_scalar<LN>, dpct_kernel_scalar<KM>, dpct_kernel_scalar<WG>>>(
             sycl::nd_range<3>(sycl::range<3>(1, groups, (size_t) gx * WG), sycl::range<3>(1, 1, WG)),
-            [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(32)]] {
+            [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(kNibSG<TD, LN>)]] {   // STRATA_EXP_NIB4: 16 for the 4-bit types
                 native_down_kernel<TD, LN, KM, false, WG>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
             });
     };
@@ -8905,6 +9049,8 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #define STRATA_GU(T) case T: launch_gu<T>(ggu, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up, cap_entries <= 80); break;
         STRATA_GU_FMTS(STRATA_GU)
 #undef STRATA_GU
+        case 10118: launch_gu<10118>(ggu, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up, cap_entries <= 80); break;   // STRATA_EXP_NIB4
+        case 10121: launch_gu<10121>(ggu, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up, cap_entries <= 80); break;   // STRATA_EXP_NIB4
         default: std::fprintf(stderr, "native_expert_grouped: gate/up type %d\n", L.gu_type); std::exit(1);
     }
 #if defined(STRATA_HIP_GFX906)
@@ -8997,6 +9143,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #define STRATA_DOWN(T) case T: launch_down<T>(gd, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
         STRATA_D_FMTS(STRATA_DOWN)
 #undef STRATA_DOWN
+        case 10221: launch_down<10221>(gd, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;   // STRATA_EXP_NIB4
         default: std::fprintf(stderr, "native_expert_grouped: down type %d\n", L.d_type); std::exit(1);
     }
     check("native_expert_grouped/down");
@@ -9080,7 +9227,33 @@ void launch(sycl::queue& q, int ty, bool gu, const sycl::half* X, float* Y, cons
                     const int64_t flat = row * K + k0;            // a multiple of 32
                     const int64_t ibs = flat >> 8;
                     const int o32 = (int) (flat & 255), o = o32 + 8 * sub;
-                    if (ty == 12) {
+                    if (ty == 10118 || ty == 10121 || ty == 10221) {
+                        // STRATA_EXP_NIB4 (strata/kernels/nib4.hpp): row `row` kept as 4-bit codes.  Values
+                        // [k0 + 8*sub, +8) = item k0/32's word `sub`: low nibbles weights 8*sub+b, high nibbles 8*sub+4+b.
+                        // The floats are dq_iq3_xxs's / dq_iq3_s's: d from the half and the scale nibble, then
+                        // d * magnitude * sign, in that order - the same FP16 values as the rebuilt GGUF blob.
+                        const int CODES = K / 32 * 16, SCALES = K / 64;
+                        const int64_t RB = ((int64_t) CODES + SCALES + K / 256 * 2 + 15) / 16 * 16;
+                        const uint8_t* rp = base + row * RB;
+                        const int kk = k0 + 8 * sub, item = kk >> 5;
+                        const uint32_t wq = *(const uint32_t*) (rp + 16 * item + 4 * sub);
+                        const uint32_t sbyte = rp[CODES + (item >> 1)];
+                        const uint32_t nib = (item & 1) ? (sbyte >> 4) : (sbyte & 15u);
+                        const sycl::half dh = *(const sycl::half*) (rp + CODES + SCALES + 2 * (kk >> 8));
+                        const bool xxs = ty == 10118;
+                        const float d = xxs ? (float) dh * (0.5f + nib) * 0.5f : (float) dh * (int) (1 + 2 * nib);
+                        float vals[8];
+#pragma unroll
+                        for (int b = 0; b < 4; ++b) {
+                            const uint32_t cl = (wq >> (8 * b)) & 15u, ch = (wq >> (8 * b + 4)) & 15u;
+                            const uint32_t ml = cl & 7u, mh = ch & 7u;
+                            const uint8_t gl = (uint8_t) (xxs ? 8 * ml + 4 + (ml == 7u ? 2 : 0) : 2 * ml + 1);
+                            const uint8_t gh = (uint8_t) (xxs ? 8 * mh + 4 + (mh == 7u ? 2 : 0) : 2 * mh + 1);
+                            vals[b] = d * gl * ((cl & 8u) ? -1.f : 1.f);
+                            vals[b + 4] = d * gh * ((ch & 8u) ? -1.f : 1.f);
+                        }
+                        store_run<sycl::half, 8>(pb + r * LDB + 8 * sub, vals);
+                    } else if (ty == 12) {
                         // Q4_K: decode only [o32 + 8*sub, +8) so we never write outside this 32-value SLM slice
                         const block_q4_K* x = (const block_q4_K*) base + ibs;
                         const int ib32 = o32 >> 5, il = ib32 >> 1, hi = ib32 & 1;
@@ -9193,7 +9366,8 @@ int fill(Grp& gp, const int32_t* cnt, int n) {
 void iq_xmx_grouped(int ty, const uint8_t* const* a, const uint8_t* const* b, const int32_t* cnt, int n,
                     const uint16_t* X, float* Y, int N, int K, void* stream) {
     if (n <= 0) return;
-    if (n > kXmxGroupMax || N % 128 != 0 || K % 32 != 0 || !is_iq(ty)) {
+    const bool nib4 = ty == 10118 || ty == 10121 || ty == 10221;   // STRATA_EXP_NIB4: 4-bit code rows, K a multiple of 256
+    if (n > kXmxGroupMax || N % 128 != 0 || K % 32 != 0 || !(is_iq(ty) || (nib4 && K % 256 == 0))) {
         std::fprintf(stderr, "iq_xmx_grouped: bad arguments (type %d, n %d, N %d, K %d)\n", ty, n, N, K);
         std::exit(1);
     }
@@ -9508,3 +9682,225 @@ void native_expert_grouped_staged(
     }
 }
 } // namespace strata::kernels
+
+// ===================================================================================================================
+// STRATA_EXP_NIB4 (strata/kernels/nib4.hpp): the host transcoder (GGUF IQ3_XXS / IQ3_S rows -> 4-bit codes) and the
+// device rebuild of the GGUF blob from a converted slot (the prompt path and the start-up check read GGUF blocks).
+#include "strata/kernels/nib4.hpp"
+
+namespace strata::nib4 {
+namespace {
+constexpr int kLevXXS[8] = {4, 12, 20, 28, 36, 44, 52, 62};
+inline int level_of(int kind, int a) {   // magnitude -> level 0..7, -1 when it is not one of the format's
+    if (kind == 0) {
+        for (int i = 0; i < 8; ++i)
+            if (kLevXXS[i] == a) return i;
+        return -1;
+    }
+    return (a >= 1 && a <= 15 && (a & 1)) ? (a - 1) / 2 : -1;
+}
+inline int8_t code_value(int kind, uint32_t c) {
+    const int m = kind == 0 ? kLevXXS[c & 7u] : (int) (2 * (c & 7u) + 1);
+    return (int8_t) ((c & 8u) ? -m : m);
+}
+inline uint32_t ksigns_host(uint32_t v8) {   // unpack_ksigns' byte: the low 7 sign bits, bit 7 their parity
+    const uint32_t v = v8 & 255u;
+    uint32_t p = 0;
+    for (int i = 0; i < 8; ++i) p ^= (v >> i) & 1u;
+    return (v ^ (p << 7)) & 255u;
+}
+// item j of the GGUF block `blk` -> its 32 weights in Multi's order (w[l] byte b = weight 4l + b) and its scale nibble
+inline void decode_xxs(const uint8_t* blk, int j, int8_t wt[32], int& nib) {
+    const uint8_t* qs = blk + 2;
+    uint32_t aux32;
+    std::memcpy(&aux32, qs + 64 + 4 * j, 4);
+    const uint8_t* q3 = qs + 8 * j;
+    for (int l0 = 0; l0 < 8; l0 += 2) {
+        const uint32_t g0 = iq3xxs_grid[q3[l0]], g1 = iq3xxs_grid[q3[l0 + 1]];
+        const uint32_t s = ksigns_host(aux32 >> (7 * l0 / 2));
+        for (int b = 0; b < 4; ++b) {
+            const int v0 = (int) ((g0 >> (8 * b)) & 255u), v1 = (int) ((g1 >> (8 * b)) & 255u);
+            wt[4 * l0 + b] = (int8_t) (((s >> b) & 1u) ? -v0 : v0);
+            wt[4 * (l0 + 1) + b] = (int8_t) (((s >> (4 + b)) & 1u) ? -v1 : v1);
+        }
+    }
+    nib = (int) (aux32 >> 28);
+}
+// block_iq3_s: d (0), qs[64] (2), qh[8] (66), signs[32] (74), scales[4] (106)
+inline void decode_s(const uint8_t* blk, int j, int8_t wt[32], int& nib) {
+    const uint8_t* qs = blk + 2 + 8 * j;
+    const int qh = blk[66 + j];
+    const uint8_t* sp = blk + 74 + 4 * j;
+    for (int l0 = 0; l0 < 8; l0 += 2) {
+        const int i0 = qs[l0] | ((qh << (8 - l0)) & 0x100), i1 = qs[l0 + 1] | ((qh << (7 - l0)) & 0x100);
+        const uint32_t g0 = iq3s_grid[i0], g1 = iq3s_grid[i1];
+        for (int b = 0; b < 4; ++b) {
+            const int v0 = (int) ((g0 >> (8 * b)) & 255u), v1 = (int) ((g1 >> (8 * b)) & 255u);
+            wt[4 * l0 + b] = (int8_t) (((sp[l0 / 2] >> b) & 1u) ? -v0 : v0);
+            wt[4 * (l0 + 1) + b] = (int8_t) (((sp[l0 / 2] >> (4 + b)) & 1u) ? -v1 : v1);
+        }
+    }
+    nib = (int) ((blk[106 + j / 2] >> (4 * (j & 1))) & 15u);
+}
+// `rows` GGUF rows of `width` values (`raw_row` bytes apart) -> converted rows (row_bytes(width) apart) at `out`
+bool encode_rows(int kind, const uint8_t* raw, uint64_t raw_row, int64_t rows, int64_t width, uint8_t* out, std::string& err) {
+    const int64_t nb = width / 256;
+    const uint64_t rb = row_bytes(width), codes = row_codes(width), scales = row_scales(width);
+    const int blk_bytes = kind == 0 ? 98 : 110;
+    for (int64_t r = 0; r < rows; ++r) {
+        const uint8_t* rr = raw + (uint64_t) r * raw_row;
+        uint8_t* orow = out + (uint64_t) r * rb;
+        for (int64_t kbx = 0; kbx < nb; ++kbx) {
+            const uint8_t* blk = rr + kbx * blk_bytes;
+            std::memcpy(orow + codes + scales + 2 * kbx, blk, 2);   // the fp16 d, bit for bit
+            for (int j = 0; j < 8; ++j) {
+                const int64_t k = kbx * 8 + j;
+                int8_t wt[32];
+                int nib = 0;
+                if (kind == 0) decode_xxs(blk, j, wt, nib);
+                else decode_s(blk, j, wt, nib);
+                uint8_t code[32];
+                for (int i = 0; i < 32; ++i) {
+                    const int m = level_of(kind, wt[i] < 0 ? -(int) wt[i] : (int) wt[i]);
+                    if (m < 0) {
+                        err = "a weight outside the format's levels (" + std::to_string((int) wt[i]) + ")";
+                        return false;
+                    }
+                    code[i] = (uint8_t) (m | (wt[i] < 0 ? 8 : 0));
+                }
+                uint8_t* oc = orow + 16 * k;
+                for (int w = 0; w < 4; ++w)
+                    for (int b = 0; b < 4; ++b) oc[4 * w + b] = (uint8_t) (code[8 * w + b] | (code[8 * w + 4 + b] << 4));
+                orow[codes + (k >> 1)] |= (uint8_t) ((k & 1) ? (nib << 4) : nib);
+                for (int w = 0; w < 4; ++w)          // the round trip: the codes as the kernel decodes them
+                    for (int b = 0; b < 4; ++b) {
+                        const uint8_t byte = oc[4 * w + b];
+                        if (code_value(kind, byte & 15u) != wt[8 * w + b] || code_value(kind, byte >> 4) != wt[8 * w + 4 + b]) {
+                            err = "the 4-bit code does not give the weight back";
+                            return false;
+                        }
+                    }
+            }
+        }
+    }
+    return true;
+}
+}  // namespace
+
+bool encode(int64_t l, const strata::kernels::cpu::NativeFmt& f, const uint8_t* raw, uint8_t* out, std::string& err) {
+    const Layer& v = layer(l);
+    std::memset(out, 0, (size_t) v.slot_bytes);
+    if (v.gu) {
+        if (!encode_rows(f.gu_type == kIQ3_XXS ? 0 : 1, raw, f.gu_row, 2 * f.n_ff, f.n_embd, out, err)) { err = "gate/up: " + err; return false; }
+    } else {
+        std::memcpy(out, raw, (size_t) f.down_off);
+    }
+    if (v.down) {
+        if (!encode_rows(1, raw + f.down_off, f.d_row, f.n_embd, f.n_ff, out + v.gu_bytes, err)) { err = "down: " + err; return false; }
+    } else {
+        std::memcpy(out + v.gu_bytes, raw + f.down_off, (size_t) (f.bytes - f.down_off));
+    }
+    return true;
+}
+
+namespace {
+// (four magnitudes' levels, 3 bits each) -> grid index; per context, for IQ3_XXS (256) and IQ3_S (512)
+struct InvTable { sycl::context ctx; uint16_t* dev[2] = {nullptr, nullptr}; };
+const uint16_t* inverse_grid(sycl::queue& q, int kind) {
+    static std::mutex mu;
+    static std::vector<InvTable> tabs;
+    std::lock_guard<std::mutex> lk(mu);
+    InvTable* t = nullptr;
+    for (auto& x : tabs)
+        if (x.ctx == q.get_context()) t = &x;
+    if (t == nullptr) { tabs.push_back({q.get_context()}); t = &tabs.back(); }
+    if (t->dev[kind] != nullptr) return t->dev[kind];
+    std::vector<uint16_t> h(4096, 0xFFFF);
+    const int n = kind == 0 ? 256 : 512;
+    for (int i = 0; i < n; ++i) {
+        const uint32_t g = kind == 0 ? iq3xxs_grid[i] : iq3s_grid[i];
+        int key = 0;
+        for (int b = 0; b < 4; ++b) {
+            const int m = level_of(kind, (int) ((g >> (8 * b)) & 255u));
+            if (m < 0) { std::fprintf(stderr, "strata: STRATA_EXP_NIB4: a %s grid byte is outside its levels\n", kind ? "IQ3_S" : "IQ3_XXS"); std::abort(); }
+            key |= m << (3 * b);
+        }
+        if (h[(size_t) key] != 0xFFFF) { std::fprintf(stderr, "strata: STRATA_EXP_NIB4: the %s grid is not unique\n", kind ? "IQ3_S" : "IQ3_XXS"); std::abort(); }
+        h[(size_t) key] = (uint16_t) i;
+    }
+    uint16_t* d = sycl::malloc_device<uint16_t>(4096, q);
+    q.memcpy(d, h.data(), 4096 * sizeof(uint16_t)).wait();
+    t->dev[kind] = d;
+    return d;
+}
+
+template <int KIND>
+void rebuild_rows(sycl::queue& q, const uint8_t* src, uint8_t* dst, uint64_t raw_row, int64_t rows, int64_t width) {
+    const uint16_t* inv = inverse_grid(q, KIND);
+    const int64_t items = width / 32, total = rows * items;
+    const uint64_t rb = row_bytes(width), codes = row_codes(width), scales = row_scales(width);
+    constexpr int BLK = KIND == 0 ? 98 : 110;
+    q.parallel_for<dpct_kernel_name<class nib4_rebuild_rows, dpct_kernel_scalar<KIND>>>(sycl::range<1>((size_t) total), [=](sycl::id<1> id) {
+        const int64_t t = (int64_t) id[0], r = t / items, k = t % items, kbx = k / 8, j = k % 8;
+        const uint8_t* orow = src + (uint64_t) r * rb;
+        const sycl::uint4 q4 = *(const sycl::uint4*) (orow + 16 * k);
+        const uint32_t ws[4] = {q4.x(), q4.y(), q4.z(), q4.w()};
+        const uint32_t sb = orow[codes + (k >> 1)];
+        const uint32_t nib = (k & 1) ? (sb >> 4) : (sb & 15u);
+        uint8_t* blk = dst + (uint64_t) r * raw_row + (uint64_t) kbx * BLK;
+        int idx[8];
+        uint32_t s8[4];
+        for (int w = 0; w < 4; ++w) {   // word w carries the item's weight words 2w (low nibbles) and 2w + 1 (high)
+            s8[w] = 0;
+            for (int h = 0; h < 2; ++h) {
+                int key = 0;
+                for (int b = 0; b < 4; ++b) {
+                    const uint32_t c = (ws[w] >> (8 * b + 4 * h)) & 15u;
+                    key |= (int) (c & 7u) << (3 * b);
+                    s8[w] |= ((c >> 3) & 1u) << (4 * h + b);
+                }
+                idx[2 * w + h] = inv[key];
+            }
+        }
+        if constexpr (KIND == 0) {
+            for (int l = 0; l < 8; ++l) blk[2 + 8 * j + l] = (uint8_t) idx[l];
+            // the pair (2w, 2w + 1) keeps the low 7 of its 8 sign bits at bit 7w (the 8th is their parity); the scale on top
+            uint32_t aux = nib << 28;
+            for (int w = 0; w < 4; ++w) aux |= (s8[w] & 127u) << (7 * w);
+            for (int b = 0; b < 4; ++b) blk[2 + 64 + 4 * j + b] = (uint8_t) (aux >> (8 * b));
+        } else {
+            uint32_t qh = 0;
+            for (int l = 0; l < 8; ++l) {
+                blk[2 + 8 * j + l] = (uint8_t) (idx[l] & 255);
+                qh |= (uint32_t) ((idx[l] >> 8) & 1) << l;
+            }
+            blk[66 + j] = (uint8_t) qh;
+            for (int w = 0; w < 4; ++w) blk[74 + 4 * j + w] = (uint8_t) s8[w];
+            if ((j & 1) == 0) {   // one scales byte holds items j and j + 1: the even item writes it
+                const uint32_t sb2 = orow[codes + ((k + 1) >> 1)];
+                const uint32_t nib2 = ((k + 1) & 1) ? (sb2 >> 4) : (sb2 & 15u);
+                blk[106 + j / 2] = (uint8_t) (nib | (nib2 << 4));
+            }
+        }
+        if (j == 0) {
+            blk[0] = orow[codes + scales + 2 * kbx];
+            blk[1] = orow[codes + scales + 2 * kbx + 1];
+        }
+    });
+}
+}  // namespace
+
+void rebuild(int64_t l, const strata::kernels::cpu::NativeFmt& f, const uint8_t* slot, uint8_t* dst, void* stream) {
+    dpct::queue_ptr q = strata::q_of(stream);
+    const Layer& v = layer(l);
+    if (v.gu) {
+        if (f.gu_type == kIQ3_XXS) rebuild_rows<0>(*q, slot, dst, f.gu_row, 2 * f.n_ff, f.n_embd);
+        else rebuild_rows<1>(*q, slot, dst, f.gu_row, 2 * f.n_ff, f.n_embd);
+    } else {
+        q->memcpy(dst, slot, (size_t) f.down_off);
+    }
+    if (v.down) rebuild_rows<1>(*q, slot + v.gu_bytes, dst + f.down_off, f.d_row, f.n_embd, f.n_ff);
+    else q->memcpy(dst + f.down_off, slot + v.gu_bytes, (size_t) (f.bytes - f.down_off));
+}
+
+}  // namespace strata::nib4

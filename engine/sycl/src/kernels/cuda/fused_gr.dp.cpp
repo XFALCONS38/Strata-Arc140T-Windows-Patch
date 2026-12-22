@@ -2715,7 +2715,8 @@ bool gf_enabled(dpct::queue_ptr st,const GrMulti& m) {
         return strata::core::kCompiledGeometry.n_embd!=2560;
     }();
     return enabled && m.T>=1 && m.T<=4 && gr_down_sliced() && !gr_more_groups(st) && !gr_large_grf(st) &&
-        gr_norm_split() && gr_up_cols()==16 && !gr_up_ilp() && strata::intel_gpu_gen(st->get_device())==strata::IntelGpuGen::Battlemage;
+        gr_norm_split() && gr_up_cols()==16 && !gr_up_ilp() &&
+        (strata::intel_gpu_gen(st->get_device())==strata::IntelGpuGen::Battlemage || strata::exp_bm_path("grf32"));
 }
 bool gf_phase(const char* phase) {
     const char* p=std::getenv("STRATA_PRIVATE_GR_F32_PHASE");
@@ -4008,7 +4009,7 @@ bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
     if ((reuse_norm || reuse_lo) && !cached_norm && !gf_enabled(st, m) && gr_norm_split() && gr_down_sliced() &&
         !gr_more_groups(st) && !gr_large_grf(st) &&
         (strata::core::kCompiledGeometry.n_embd != 2560 || (!gr_up_ilp() && gr_up_cols() == UPM_COLS)) &&
-        strata::intel_gpu_gen(st->get_device()) == strata::IntelGpuGen::Battlemage &&
+        (strata::intel_gpu_gen(st->get_device()) == strata::IntelGpuGen::Battlemage || strata::exp_bm_path("grreuse")) &&
         gr_reuse_safe(a, n_tok, xn_scratch)) {
         m.cached_norm = reuse_norm;
         m.cached_lo = reuse_lo;

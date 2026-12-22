@@ -50,6 +50,481 @@ import socket
 import socketserver
 import struct
 import shutil
+# ---------------------------------------------------------------------------------------------------------------
+# Thinking control.  On/off switches come from the launcher (settings.ini [thinking]) as environment variables;
+# the wording the model reads, the trigger phrases and the numbers come from thinking-control.ini (the launcher passes
+# its path in STRATA_THINKING_CONTROL).  Anything missing or broken in that file keeps the built-in value below, and
+# the server prints what it loaded.
+# ---------------------------------------------------------------------------------------------------------------
+EARLY_WRAP = os.environ.get("STRATA_EARLY_WRAP", "0") == "1"
+FINAL_CHECK = os.environ.get("STRATA_FINAL_CHECK", "0") == "1"
+THINK_RULES = os.environ.get("STRATA_THINK_RULES", "0") == "1"
+REP_WATCH = os.environ.get("STRATA_REP_WATCH", "0") == "1"
+STUCK_WATCH = os.environ.get("STRATA_STUCK_WATCH", "0") == "1"
+
+# --- built-in values (thinking-control.ini overrides each one) ---
+THINK_RULES_HEADER = "How to think for this task:"
+THINK_RULES_LIST = [
+    "First, note the facts you need and what kind of thing each one is (for example: which names are people, which are "
+    "services, which are operating systems; which fields a record has). Do this once.",
+    "Solve step by step. If something is ambiguous, pick the most natural reading, say so in one sentence, and move on. "
+    "Do not debate it.",
+    "Check each result once, with a different method from the one that produced it (for example, count it from another "
+    "angle). Do not repeat the same scan, and do not re-list data you have already listed.",
+    "Do not draft the final answer or the final code inside your thinking. Once the result is checked, stop thinking and "
+    "write the answer directly.",
+]
+EARLY_WRAP_MIN_CHARS = 3000
+EARLY_WRAP_MAX_LINE = 400
+EARLY_WRAP_REGEX = (
+    r"^(?:\*\*)?(?:now,?\s+|ok,?\s+|okay,?\s+|so,?\s+|great[.!,]?\s+)?(?:let me\s+|let's\s+|i'?ll\s+|i will\s+|(?:we |i )?need(?:\s+to)?\s+|time to\s+)?"
+    r"(?:(?:write|present|structure|compose|draft|give|format|produce|output)(?:\s+(?:up|out))?\b.*\b"
+    r"(?:answer|answers|explanation|reasoning|solution|code|module|output|lines|table|final|response|write-?up|nicely|cleanly|clearly)"
+    r"|format\b|final\s+(?:answer|answers|code|output|response)\b)")
+EARLY_WRAP_EXTRA = []            # plain phrases: a thinking line that starts with one of them also fires
+# a "ready" line that also matches this is about one part of a longer task ("write the code for step 2"): it does not fire
+EARLY_WRAP_EXCLUDE = (r"\b(?:first|part|step|stage|section|question|item|task|phase|q)\s*#?\d+\b|\bfirst\b|\bfor\s+now\b|"
+                      r"\bfor\s+each\b|\bsub-?(?:task|question|problem)s?\b")
+EARLY_WRAP_SKIP_CODE = True      # never fire on a line inside a ``` code block of the thinking
+WRAP_TEXT = "I have thought about this long enough; time to give my answer."
+FINAL_CHECK_MAX_CHARS = 3000
+FINAL_CHECK_LINE = ("(Before I answer: I compare each value in my final result with what I proved and verified above, "
+                    "one item at a time, and fix any item that does not match. Then I answer.)")
+REP_WATCH_MAX = 6
+REP_WIN, REP_HIT, REP_MIN_CHARS, REP_SHARE = 14, 11, 2000, 0.75
+REP_RECHECK_REGEX = (r"^\W*(?:let me|let's|i'll|i will|now let me|ok,? let me)\s+(?:double[- ]?check|re-?scan|re-?verify|re-?check|"
+                     r"re-?count|re-?list|verify (?:again|once more|by (?:re-?)?scanning)|check again|go through (?:the )?(?:whole|entire|full) "
+                     r"(?:list|ledger|records?)|systematically (?:go through|scan|re-?scan|list))")
+REP_RECHECK_EXTRA = []
+REP_LINE_REPEAT = ("(I am repeating work I already did above, and its result stands. I will not redo it; I continue with the next "
+                   "step, or give the answer if every part is done.)")
+REP_LINE_RECHECK = ("(I will not re-list everything: the pass above was done item by item. I only spot-check the one or two items "
+                    "most likely to be wrong, then move on.)")
+STUCK_HITS = 2
+STUCK_REGEX = (r"\b(?:puzzle|problem|clues?|constraints?)\s+(?:as stated\s+)?(?:is|are|seems?|appears?)\s+(?:to be\s+)?(?:inconsistent|"
+               r"contradictory|impossible|unsolvable)|\b(?:all|both|every)\s+(?:\w+\s+)?(?:cases?|options?|arrangements?|placements?|"
+               r"layouts?)?\s*(?:fail|failed|are invalid|invalid|impossible)\b|\b(?:two|three|multiple|several|many|\d+)\s+(?:valid\s+|"
+               r"different\s+)?solutions\b|\bnot\s+unique\b|something.?s\s+(?:off|wrong)|\bi\s+must\s+be\s+mis(?:reading|understanding|interpreting)")
+STUCK_EXTRA = []
+STUCK_LINE = ("(My cases keep failing or not coming out to one answer. That usually means I misread a clue or made a slip, not that "
+              "the problem is broken. I re-read each clue word by word, check what kind of thing each word refers to, then redo "
+              "the case split once, carefully, writing each case in one line.)")
+
+def _load_thinking_control():
+    """Read thinking-control.ini (path in STRATA_THINKING_CONTROL) over the built-in values above."""
+    g = globals()
+    path = os.environ.get("STRATA_THINKING_CONTROL", "")
+    if not path:
+        return
+    import configparser, re as _re
+    if not os.path.isfile(path):
+        print(f"[strata] thinking control: {path} not found - built-in values", flush=True)
+        return
+    cp = configparser.ConfigParser(interpolation=None, strict=False, delimiters=("=",), comment_prefixes=(";", "#"), inline_comment_prefixes=None)
+    try:
+        cp.read(path, encoding="utf-8-sig")
+    except Exception as e:
+        print(f"[strata] thinking control: could not read {path} ({e}) - built-in values", flush=True)
+        return
+    used, bad = [], []
+    def get(sec, key):
+        if cp.has_option(sec, key):
+            v = cp.get(sec, key).strip()
+            if v != "":
+                return v
+        return None
+    def num(sec, key, name, kind=int, lo=None):
+        v = get(sec, key)
+        if v is None:
+            return
+        try:
+            x = kind(v)
+            if lo is not None and x < lo:
+                raise ValueError("too small")
+            g[name] = x; used.append(f"{sec}.{key}")
+        except Exception:
+            bad.append(f"{sec}.{key}={v!r}")
+    def text(sec, key, name):
+        v = get(sec, key)
+        if v is not None:
+            g[name] = v; used.append(f"{sec}.{key}")
+    def regex(sec, key, name):
+        v = get(sec, key)
+        if v is None:
+            return
+        try:
+            _re.compile(v); g[name] = v; used.append(f"{sec}.{key}")
+        except Exception as e:
+            bad.append(f"{sec}.{key} (not a valid pattern: {e})")
+    def phrases(sec, key, name):
+        v = get(sec, key)
+        if v is not None:
+            g[name] = [p.strip().lower() for p in v.split("|") if p.strip()]; used.append(f"{sec}.{key}")
+    # [rules]: header, rule1, rule2, ... (an empty ruleN is skipped; numbering is redone in order)
+    if cp.has_section("rules"):
+        text("rules", "header", "THINK_RULES_HEADER")
+        nums = sorted(int(k[4:]) for k in cp.options("rules") if k.startswith("rule") and k[4:].isdigit())
+        if nums:
+            g["THINK_RULES_LIST"] = [cp.get("rules", f"rule{n}").strip() for n in nums if cp.get("rules", f"rule{n}").strip()]
+            used.append(f"rules.rule1-{nums[-1]}")
+    num("early_wrap", "min_chars", "EARLY_WRAP_MIN_CHARS", int, 0)
+    num("early_wrap", "max_line_chars", "EARLY_WRAP_MAX_LINE", int, 1)
+    regex("early_wrap", "trigger_pattern", "EARLY_WRAP_REGEX")
+    phrases("early_wrap", "extra_triggers", "EARLY_WRAP_EXTRA")
+    regex("early_wrap", "exclude_pattern", "EARLY_WRAP_EXCLUDE")
+    v = get("early_wrap", "skip_in_code")
+    if v is not None:
+        g["EARLY_WRAP_SKIP_CODE"] = v.lower() in ("on", "yes", "true", "1"); used.append("early_wrap.skip_in_code")
+    text("early_wrap", "wrap_text", "WRAP_TEXT")
+    num("final_check", "max_chars", "FINAL_CHECK_MAX_CHARS", int, 0)
+    text("final_check", "text", "FINAL_CHECK_LINE")
+    num("rep_watch", "max_lines_added", "REP_WATCH_MAX", int, 0)
+    num("rep_watch", "window_lines", "REP_WIN", int, 1)
+    num("rep_watch", "repeat_lines", "REP_HIT", int, 1)
+    num("rep_watch", "repeat_share", "REP_SHARE", float, 0)
+    num("rep_watch", "min_chars", "REP_MIN_CHARS", int, 0)
+    regex("rep_watch", "recheck_pattern", "REP_RECHECK_REGEX")
+    phrases("rep_watch", "extra_recheck_triggers", "REP_RECHECK_EXTRA")
+    text("rep_watch", "repeat_text", "REP_LINE_REPEAT")
+    text("rep_watch", "recheck_text", "REP_LINE_RECHECK")
+    num("stuck_watch", "hits", "STUCK_HITS", int, 1)
+    regex("stuck_watch", "trigger_pattern", "STUCK_REGEX")
+    phrases("stuck_watch", "extra_triggers", "STUCK_EXTRA")
+    text("stuck_watch", "text", "STUCK_LINE")
+    print(f"[strata] thinking control: {path}: {len(used)} values loaded" + (f"; ignored (kept built-in): {', '.join(bad)}" if bad else ""), flush=True)
+
+_load_thinking_control()
+THINK_RULES_TEXT = THINK_RULES_HEADER + "\n" + "\n".join(f"{i}. {r}" for i, r in enumerate(THINK_RULES_LIST, 1))
+FINAL_CHECK_TEXT = "\n" + FINAL_CHECK_LINE.strip() + "\n\n"
+REP_NUDGE_REPEAT = "\n" + REP_LINE_REPEAT.strip() + "\n\n"
+REP_NUDGE_RECHECK = REP_LINE_RECHECK.strip() + "\n"
+REP_NUDGE_STUCK = "\n" + STUCK_LINE.strip() + "\n\n"
+def _onoff(x):
+    return "on" if x else "off"
+print(f"[strata] thinking: early_wrap={_onoff(EARLY_WRAP)} final_check={_onoff(FINAL_CHECK)} "
+      f"thinking_rules={_onoff(THINK_RULES)} ({len(THINK_RULES_LIST)} rules) rep_watch={_onoff(REP_WATCH)} "
+      f"stuck_watch={_onoff(STUCK_WATCH)}", flush=True)
+
+# ---- Data watch (STRATA_DATA_WATCH): stops "listing every entry" and "listing it all again" while it happens ----
+DATA_WATCH = os.environ.get("STRATA_DATA_WATCH", "0") == "1"
+DATA_ID_REGEX = r"^\s*(?:[-*\u2022]\s*)?\(?#?[A-Za-z]{0,4}-?\d{3,}\b"   # a line that starts with an entry id: #0007, 0007, INV-1234
+DATA_MATCH_REGEX = r"\u2713|\u2714|\u2705|\bmatch(?:es|ed)?\b|\byes\b|(?:->|\u2192|=|:)\s*\$?\d[\d,]*(?:\.\d+)?\s*$"   # a line marked as a hit
+DATA_WIN, DATA_LIST_LINES, DATA_NONMATCH_SHARE = 10, 8, 0.6
+DATA_MIN_CHARS = 1500
+DATA_MAX_LINES_ADDED = 4
+DATA_RESCAN_AFTER_IDS = 20      # "rescan" only acts once the thinking has listed this many entries (data work, not a puzzle or code)
+DATA_FILTER_LINE = "(From here on I write down only the entries that meet the conditions; entries that do not match I skip without writing them.)"
+DATA_RESCAN_LINE = ("(I do not go through the data again from the start. If I want to check, I look only at the few entries closest to "
+                    "the conditions, then continue.)")
+
+def _load_data_watch_control():
+    g = globals()
+    path = os.environ.get("STRATA_THINKING_CONTROL", "")
+    if not path or not os.path.isfile(path):
+        return
+    import configparser, re as _re
+    cp = configparser.ConfigParser(interpolation=None, strict=False, delimiters=("=",), comment_prefixes=(";", "#"), inline_comment_prefixes=None)
+    try:
+        cp.read(path, encoding="utf-8-sig")
+    except Exception:
+        return
+    if not cp.has_section("data_watch"):
+        return
+    def get(k):
+        v = cp.get("data_watch", k, fallback="").strip()
+        return v or None
+    for k, name, kind in (("window_lines", "DATA_WIN", int), ("list_lines", "DATA_LIST_LINES", int),
+                          ("nonmatch_share", "DATA_NONMATCH_SHARE", float), ("min_chars", "DATA_MIN_CHARS", int),
+                          ("max_lines_added", "DATA_MAX_LINES_ADDED", int), ("rescan_after_entries", "DATA_RESCAN_AFTER_IDS", int)):
+        v = get(k)
+        if v is not None:
+            try:
+                g[name] = kind(v)
+            except Exception:
+                print(f"[strata] thinking control: data_watch.{k}={v!r} ignored (kept built-in)", flush=True)
+    for k, name in (("entry_pattern", "DATA_ID_REGEX"), ("match_pattern", "DATA_MATCH_REGEX")):
+        v = get(k)
+        if v is not None:
+            try:
+                _re.compile(v); g[name] = v
+            except Exception as e:
+                print(f"[strata] thinking control: data_watch.{k} not a valid pattern ({e}) - built-in kept", flush=True)
+    for k, name in (("filter_text", "DATA_FILTER_LINE"), ("rescan_text", "DATA_RESCAN_LINE")):
+        v = get(k)
+        if v is not None:
+            g[name] = v
+
+_load_data_watch_control()
+DATA_NUDGE_FILTER = "\n" + DATA_FILTER_LINE.strip() + "\n"
+DATA_NUDGE_RESCAN = "\n" + DATA_RESCAN_LINE.strip() + "\n"
+print(f"[strata] thinking: data_watch={'on' if DATA_WATCH else 'off'}", flush=True)
+
+class DataWatch:
+    """Reads the thinking line by line. "filter": most of the last lines list entries that do not match (the model is
+    writing out every entry); "rescan": a line starts going through the data again. Lines in ``` blocks are skipped."""
+    def __init__(self):
+        import re as _re
+        self._id = _re.compile(DATA_ID_REGEX)
+        self._hit = _re.compile(DATA_MATCH_REGEX, _re.I)
+        self._rescan = _re.compile(REP_RECHECK_REGEX, _re.I)
+        self.buf, self.chars, self.in_code, self.recent, self.cool, self.added, self.ids_seen = "", 0, False, [], 0, 0, 0
+    def feed(self, text):
+        out = None
+        self.buf += text
+        self.chars += len(text)
+        while "\n" in self.buf:
+            line, self.buf = self.buf.split("\n", 1)
+            s = line.strip()
+            if s.startswith("```"):
+                self.in_code = not self.in_code
+                continue
+            if self.in_code or not s:
+                continue
+            if self.chars >= DATA_MIN_CHARS and self.ids_seen >= DATA_RESCAN_AFTER_IDS and self._rescan.match(s):
+                out = "rescan"
+                continue
+            if self._id.match(line):
+                self.ids_seen += 1
+                self.recent = (self.recent + [0 if self._hit.search(s) else 1])[-DATA_WIN:]
+            else:
+                self.recent = (self.recent + [None])[-DATA_WIN:]
+            if self.cool:
+                self.cool -= 1
+                continue
+            ids = [r for r in self.recent if r is not None]
+            if (self.chars >= DATA_MIN_CHARS and len(ids) >= DATA_LIST_LINES
+                    and sum(ids) >= DATA_NONMATCH_SHARE * len(ids)):
+                out, self.cool, self.recent = "filter", DATA_WIN * 3, []
+        return out
+
+# ---- Rewind (STRATA_REWIND): cuts a re-scan / re-sum / write-everything-out out of the thinking and goes on ----------
+# The watch below finds the line where such a pass starts; the server then sends the engine the prompt plus the
+# thinking up to that line plus one short line of its own, so the model never sees the pass it was starting (the engine
+# reads the kept thinking again from its checkpoint at the end of the prompt).  Only for a long input.
+REWIND = os.environ.get("STRATA_REWIND", "0") == "1"
+REWIND_MIN_ATOMS = 200          # the input must have this many distinct specific pieces (numbers, ids, codes, rare words)
+REWIND_RUN_LINES = 15           # "writing everything out": this many lines in a row that copy pieces of the input
+REWIND_LINE_ATOMS = 2
+REWIND_MIN_CHARS = 1000
+REWIND_MAX_CUTS = 4
+REWIND_RESCAN_LINE = ("(Instead of going through all the data again, I re-read the original input line of each entry I "
+                      "counted and confirm it really matches; then I continue.)")
+REWIND_RESUM_LINE = "(I check the result once with a quick independent check, not by redoing every step; then I continue.)"
+REWIND_TRANSCRIBE_LINE = "(I write down only the entries that meet all the conditions, one short line each.)"
+REWIND_AGAIN_REGEX = (r"\b(?:double[- ]?check(?:ing)?|re-?verify|verify|re-?check|re-?scan(?:ning)?|re-?list|re-?count|re-?read|"
+                      r"re-?examine|re-?add|re-?compute|again|once more|missed|miss any|didn'?t miss|haven'?t missed|captured all|"
+                      r"different order|another order|cross-?check)\b")
+REWIND_THROUGH_REGEX = (r"\b(?:scan(?:ning)?|go(?:ing)? (?:back )?through|list(?:ing)?|count(?:ing)?|records?|entries|entry|ledger|"
+                        r"data|lines|occurrences|rows|items|sum|add(?:ing)?|total|multiplications?|each|every|all)\b")
+REWIND_MATH_REGEX = r"\b(?:sum|subtotal|total|add(?:ing|ition)?|re-?add|multiplications?|calculation|arithmetic|grouping|computation)\b"
+REWIND_DATA_REGEX = r"\b(?:scan(?:ning)?|go(?:ing)? (?:back )?through|records?|entries|ledger|data|lines|occurrences|rows|list(?:ing)?|missed)\b"
+REWIND_START_REGEX = r"^\W*(?:(?:ok|okay|now|so|but|wait|hmm|actually)[,.]?\s+)*(?:let me|let's|i'll|i will|i should|i need to|need to|we should)\b"
+
+def _load_rewind_control():
+    g = globals()
+    path = os.environ.get("STRATA_THINKING_CONTROL", "")
+    if not path or not os.path.isfile(path):
+        return
+    import configparser, re as _re
+    cp = configparser.ConfigParser(interpolation=None, strict=False, delimiters=("=",), comment_prefixes=(";", "#"), inline_comment_prefixes=None)
+    try:
+        cp.read(path, encoding="utf-8-sig")
+    except Exception:
+        return
+    if not cp.has_section("rewind"):
+        return
+    def get(k):
+        v = cp.get("rewind", k, fallback="").strip()
+        return v or None
+    for k, name in (("min_input_pieces", "REWIND_MIN_ATOMS"), ("copy_run_lines", "REWIND_RUN_LINES"),
+                    ("pieces_per_copied_line", "REWIND_LINE_ATOMS"), ("min_chars", "REWIND_MIN_CHARS"), ("max_cuts", "REWIND_MAX_CUTS")):
+        v = get(k)
+        if v is not None:
+            try:
+                g[name] = int(v)
+            except Exception:
+                print(f"[strata] thinking control: rewind.{k}={v!r} ignored (kept built-in)", flush=True)
+    for k, name in (("again_pattern", "REWIND_AGAIN_REGEX"), ("through_pattern", "REWIND_THROUGH_REGEX"),
+                    ("math_pattern", "REWIND_MATH_REGEX"), ("data_pattern", "REWIND_DATA_REGEX"), ("start_pattern", "REWIND_START_REGEX")):
+        v = get(k)
+        if v is not None:
+            try:
+                _re.compile(v); g[name] = v
+            except Exception as e:
+                print(f"[strata] thinking control: rewind.{k} not a valid pattern ({e}) - built-in kept", flush=True)
+    for k, name in (("rescan_text", "REWIND_RESCAN_LINE"), ("resum_text", "REWIND_RESUM_LINE"), ("transcribe_text", "REWIND_TRANSCRIBE_LINE")):
+        v = get(k)
+        if v is not None:
+            g[name] = v
+
+_load_rewind_control()
+print(f"[strata] thinking: rewind={'on' if REWIND else 'off'}", flush=True)
+
+class RewindWatch:
+    """Finds where a pass over the input starts again.  feed() returns (kind, line) - kind rescan | resum | transcribe,
+    line = the number of the thinking line to cut at (lines before it are kept) - or None."""
+    _WORD = None
+    _COMMON = set("""the and for with that this from have has had are was were will would should could into over under then than
+when what which while where who whom whose your their there these those them they been being about after before again also
+only each every some most more less many much other such same very just like make made need needs note line lines total
+value values number numbers item items record records status first second third last next list check answer question
+questions given using used shows show give rule rules order level part parts case cases data table entry entries""".split())
+    @classmethod
+    def atoms_of(cls, text):
+        import re as _re
+        if cls._WORD is None:
+            cls._WORD = _re.compile(r"[A-Za-z][A-Za-z\-']+|[#A-Za-z\-]*\d[\w.\-,/:]*")
+        out = []
+        for t in cls._WORD.findall(text):
+            tt = t.strip(".,:;").lower()
+            if any(c.isdigit() for c in tt):
+                if len(tt) >= 2:
+                    out.append(tt)
+            elif len(tt) >= 4 and tt not in cls._COMMON:
+                out.append(tt)
+        return out
+    def __init__(self, prompt_text):
+        import re as _re
+        from collections import Counter
+        cnt = Counter(self.atoms_of(prompt_text))
+        self.atoms = {a for a, c in cnt.items() if any(ch.isdigit() for ch in a) or c <= 3}
+        self.active = len(self.atoms) >= REWIND_MIN_ATOMS
+        self._again = _re.compile(REWIND_AGAIN_REGEX, _re.I)
+        self._through = _re.compile(REWIND_THROUGH_REGEX, _re.I)
+        self._math = _re.compile(REWIND_MATH_REGEX, _re.I)
+        self._data = _re.compile(REWIND_DATA_REGEX, _re.I)
+        self._start = _re.compile(REWIND_START_REGEX, _re.I)
+        self._calc = _re.compile(r"[=*\u00d7\u2212+]\s*\$?\d")
+        self.buf, self.chars, self.in_code, self.line_no = "", 0, False, 0
+        self.run_start, self.run_len, self.transcribe_done, self.cuts = None, 0, 0, 0
+    def feed(self, text):
+        out = None
+        self.buf += text
+        self.chars += len(text)
+        while "\n" in self.buf:
+            line, self.buf = self.buf.split("\n", 1)
+            ln = self.line_no
+            self.line_no += 1
+            s = line.strip()
+            if s.startswith("```"):
+                self.in_code = not self.in_code
+                self.run_start, self.run_len = None, 0
+                continue
+            if self.in_code or not self.active or self.cuts >= REWIND_MAX_CUTS or s.startswith("("):
+                continue
+            if (self.chars >= REWIND_MIN_CHARS and self._start.match(s) and self._again.search(s)
+                    and self._through.search(s)):
+                kind = "resum" if (self._math.search(s) and not self._data.search(s)) else "rescan"
+                out = (kind, ln)
+                self.cuts += 1
+                self.run_start, self.run_len = None, 0
+                continue
+            hits = sum(1 for a in self.atoms_of(line) if a in self.atoms)
+            if hits >= REWIND_LINE_ATOMS and not self._calc.search(s):
+                if self.run_start is None:
+                    self.run_start = ln
+                self.run_len += 1
+                if self.run_len == REWIND_RUN_LINES and self.transcribe_done < 2 and self.chars >= REWIND_MIN_CHARS:
+                    out = ("transcribe", self.run_start)
+                    self.cuts += 1
+                    self.transcribe_done += 1
+            elif s:
+                self.run_start, self.run_len = None, 0
+        return out
+
+class RepWatch:
+    STOP = {"the", "and", "a", "an", "of", "to", "in", "is", "it", "so", "no", "yes", "not", "for", "with", "on", "at",
+            "by", "be", "this", "that", "as", "or", "we", "i", "let", "me", "check", "ok", "good", "also", "then"}
+    def __init__(self, repeat=True, stuck=False):
+        import re as _re
+        self.do_repeat, self.do_stuck = repeat, stuck
+        self.WIN, self.HIT, self.MIN_CHARS, self.SHARE = REP_WIN, REP_HIT, REP_MIN_CHARS, REP_SHARE
+        self._w = _re.compile(r"[a-z0-9]+(?:\.[0-9]+)?")
+        self._recheck = _re.compile(REP_RECHECK_REGEX, _re.I)
+        self._stuck = _re.compile(STUCK_REGEX, _re.I)
+        self.stuck_n, self.stuck_done, self.in_code = 0, False, False
+        self.seen, self.recent, self.buf, self.chars, self.cool = set(), [], "", 0, 0
+    def _line(self, line):
+        words = [w for w in self._w.findall(line.lower()) if w not in self.STOP]
+        anchors = [w for w in words if any(c.isdigit() for c in w) and len(w) >= 2]
+        if anchors:
+            a = anchors[0]
+            keys = {("p", a, w) for w in words if w != a}
+            if len(keys) < 2:
+                return None
+        else:
+            if len(words) < 4:
+                return None
+            keys = {("g",) + tuple(words[i:i + 3]) for i in range(len(words) - 2)}
+        r = len(keys & self.seen) >= self.SHARE * len(keys)
+        self.seen |= keys
+        return r
+    def feed(self, text):
+        """Thinking text in; "repeat", "recheck" or "stuck" when a line just ended that calls for a steer, else None."""
+        out = None
+        self.buf += text
+        self.chars += len(text)
+        while "\n" in self.buf:
+            line, self.buf = self.buf.split("\n", 1)
+            if line.strip().startswith("```"):
+                self.in_code = not self.in_code
+                continue
+            if self.in_code:
+                continue
+            low = line.strip().lower()
+            if self.do_stuck and not self.stuck_done:
+                n = len(self._stuck.findall(line)) + sum(1 for p in STUCK_EXTRA if p in low)
+                if n:
+                    self.stuck_n += n
+                    if self.stuck_n >= STUCK_HITS:
+                        out, self.stuck_done = "stuck", True
+                        continue
+            if not self.do_repeat:
+                continue
+            if self.chars >= self.MIN_CHARS and (self._recheck.match(line.strip())
+                                                 or any(low.startswith(p) for p in REP_RECHECK_EXTRA)):
+                out = "recheck"
+                continue
+            r = self._line(line)
+            if r is None:
+                continue
+            self.recent = (self.recent + [r])[-self.WIN:]
+            if self.cool:
+                self.cool -= 1
+                continue
+            if self.chars >= self.MIN_CHARS and len(self.recent) == self.WIN and sum(self.recent) >= self.HIT:
+                out, self.cool, self.recent = "repeat", self.WIN * 2, []
+        return out
+def with_think_rules(messages):
+    if not THINK_RULES or not isinstance(messages, list):
+        return messages
+    msgs = list(messages)
+    if msgs and isinstance(msgs[0], dict) and msgs[0].get("role") == "system" and isinstance(msgs[0].get("content"), str):
+        msgs[0] = {**msgs[0], "content": msgs[0]["content"].rstrip() + "\n\n" + THINK_RULES_TEXT}
+    else:
+        msgs.insert(0, {"role": "system", "content": THINK_RULES_TEXT})
+    return msgs
+_EARLY_WRAP_RE = None
+_EARLY_WRAP_EX = None
+def early_wrap_hit(text):
+    global _EARLY_WRAP_RE
+    if _EARLY_WRAP_RE is None:
+        import re as _re
+        _EARLY_WRAP_RE = _re.compile(EARLY_WRAP_REGEX, _re.I)
+    if len(text) < EARLY_WRAP_MIN_CHARS or not text.endswith("\n"):
+        return False
+    line = text.rstrip("\n").rsplit("\n", 1)[-1].strip()
+    if len(line) >= EARLY_WRAP_MAX_LINE or not line or line.endswith("?"):
+        return False                     # a question to itself ("Should I format it as a table?") is not "ready"
+    if EARLY_WRAP_SKIP_CODE and text.count("```") % 2 == 1:
+        return False                     # inside a code block (print("Final answer:") is code, not a decision)
+    if not (_EARLY_WRAP_RE.match(line) is not None or any(line.lower().startswith(p) for p in EARLY_WRAP_EXTRA)):
+        return False
+    global _EARLY_WRAP_EX
+    if _EARLY_WRAP_EX is None:
+        import re as _re
+        _EARLY_WRAP_EX = _re.compile(EARLY_WRAP_EXCLUDE, _re.I) if EARLY_WRAP_EXCLUDE else False
+    return not (_EARLY_WRAP_EX and _EARLY_WRAP_EX.search(line))
 import subprocess
 import sys
 import tempfile
@@ -5945,7 +6420,8 @@ class Service:
         if getattr(self, "ling32", False):            # Ling's template thinks when `enable_thinking` is missing: it is always passed (serve/ling32_dialect.py)
             return self.template.render(messages, tools=tools, **ling32_dialect.template_kwargs(kwargs))
         if getattr(self, "family", None) == "qwen4":   # Qwen4-35B-A3B: its own levels (serve/qwen4_dialect.py); the history is at the request's level, no effort-end rewrite
-            return self.template.render(messages, tools=tools, **qwen4_dialect.template_kwargs(kwargs))
+            return self.template.render(with_think_rules(messages) if qwen4_dialect.thinking_enabled(qwen4_dialect.template_kwargs(kwargs)) else messages,
+                                        tools=tools, **qwen4_dialect.template_kwargs(kwargs))
         if self.inkling:                               # Inkling-2-Mini: the request's thinking level reaches the template; level 0 skips the thinking turn at the prompt boundary (#6612, #6620, #6627)
             tk = inkling_dialect.template_kwargs(kwargs)
             on = bool(tk["enable_thinking"])
@@ -6690,6 +7166,25 @@ class Service:
                         rate.clear()                    # the previous request's samples must not leak into this one
                     before = getattr(self.engine, "last", None)
                     last_print = time.time()
+                    ew_text = ""   # STRATA_EARLY_WRAP: the thinking so far
+                    rw = RepWatch(REP_WATCH, STUCK_WATCH) if (REP_WATCH or STUCK_WATCH) else None   # STRATA_REP_WATCH / STRATA_STUCK_WATCH
+                    rw_n, rw_pending, nudge_text = 0, None, None
+                    fc_at = None   # STRATA_FINAL_CHECK: thinking length when the final check was asked for
+                    dw = DataWatch() if DATA_WATCH else None   # STRATA_DATA_WATCH
+                    dw_n, dw_pending = 0, None
+                    # STRATA_REWIND: the watch (only with thinking and a long input), where each thinking line ends in the
+                    # generated ids (None: the line did not end at a token boundary), the reasoning text, the cut to make
+                    rwd = None
+                    if REWIND and thinking:
+                        try:
+                            rwd = RewindWatch(self.tok.decode(ids))
+                            if not rwd.active:
+                                rwd = None
+                        except Exception as e:
+                            print(f"[strata] rewind: off for this request ({e})", flush=True)
+                            rwd = None
+                    rwd_line_tok, rwd_line_chr, rwd_text, rwd_pending, rwd_start, rwd_n = [], [], "", None, None, 0
+                    rewind_to = None
                     prompt, thought, wraps = ids, 0, 0  # thought: the reasoning tokens so far (the budget's count); wraps: the wrap-ups done
                     # the engine stops at the budget itself (HOLD_KEY), when it can and </think> is one token: a --batch engine
                     # only when its slots say they hold too (READY holdb)
@@ -6777,6 +7272,27 @@ class Service:
                                 for ev in evs:
                                     if self.reasoning_loop_recovery and ev.kind == "reasoning":
                                         reasoning_text += ev.text or ""
+                                    if rwd is not None and ev.kind == "reasoning" and ev.text:
+                                        if rwd_start is None:
+                                            rwd_start = (len(raw_ids) - 1, 0)
+                                        k = ev.text.count("\n")
+                                        if k:
+                                            base = len(rwd_text)
+                                            pos = [i for i, c in enumerate(ev.text) if c == "\n"]
+                                            for j, i in enumerate(pos):
+                                                clean = (j == k - 1 and ev.text.endswith("\n") and piece.endswith("\n"))
+                                                rwd_line_tok.append(len(raw_ids) if clean else None)
+                                                rwd_line_chr.append(base + i + 1)
+                                        rwd_text += ev.text
+                                        hit = rwd.feed(ev.text)
+                                        if hit and rwd_pending is None:
+                                            rwd_pending = hit
+                                    if dw is not None and ev.kind == "reasoning" and dw_n < DATA_MAX_LINES_ADDED:
+                                        dw_pending = dw.feed(ev.text or "") or dw_pending
+                                    if rw is not None and ev.kind == "reasoning" and rw_n < REP_WATCH_MAX:
+                                        rw_pending = rw.feed(ev.text or "") or rw_pending
+                                    if EARLY_WRAP and ev.kind == "reasoning":
+                                        ew_text += ev.text or ""
                                     if ev.kind in ("content", "tool_start", "tool_call"):
                                         answered = True
                                     yield "event", ev
@@ -6801,6 +7317,44 @@ class Service:
                                             recover_prompt = focused_recovery_prompt(self.tok, ids, raw_ids)
                                             if recover_prompt is not None:
                                                 break
+                                if (rwd_pending and parser.state == "reasoning" and parser.clean and not detok.pending()):
+                                    kind, cut_line = rwd_pending
+                                    rwd_pending = None
+                                    cut_tok = cut_chr = None
+                                    for L in range(cut_line - 1, -1, -1):          # the end of the last kept line
+                                        if L < len(rwd_line_tok) and rwd_line_tok[L] is not None:
+                                            cut_tok, cut_chr = rwd_line_tok[L], rwd_line_chr[L]
+                                            break
+                                    if cut_tok is None and rwd_start is not None and cut_line == 0:
+                                        cut_tok, cut_chr = rwd_start
+                                    if cut_tok is not None and 0 <= cut_tok < len(raw_ids):
+                                        rewind_to = (cut_tok, cut_chr, kind, cut_line)
+                                        break
+                                if (dw_pending and parser.state == "reasoning" and parser.clean and not detok.pending()):
+                                    nudge_text = DATA_NUDGE_FILTER if dw_pending == "filter" else DATA_NUDGE_RESCAN
+                                    print(f"[strata] data watch: {dw_pending} at {dw.chars} chars of thinking: steering on", flush=True)
+                                    dw_pending = None
+                                    dw_n += 1
+                                    break
+                                if (rw_pending and parser.state == "reasoning" and parser.clean and not detok.pending()):
+                                    nudge_text = REP_NUDGE_REPEAT if rw_pending == "repeat" else REP_NUDGE_STUCK if rw_pending == "stuck" else REP_NUDGE_RECHECK
+                                    print(f"[strata] repetition watch: {rw_pending} at {len(ew_text) if EARLY_WRAP else rw.chars} chars of thinking: steering on", flush=True)
+                                    rw_pending = None
+                                    rw_n += 1
+                                    break
+                                if (EARLY_WRAP and not wraps and parser.state == "reasoning" and parser.clean
+                                        and not detok.pending()
+                                        and (early_wrap_hit(ew_text)
+                                             or (fc_at is not None and len(ew_text) - fc_at > FINAL_CHECK_MAX_CHARS))):
+                                    if FINAL_CHECK and fc_at is None:
+                                        print("[strata] final check: the thinking says the answer is ready (" + repr(ew_text.rstrip().rsplit(chr(10), 1)[-1][:80]) + "): asking for one check of the final result", flush=True)
+                                        nudge_text = FINAL_CHECK_TEXT
+                                        ew_text += FINAL_CHECK_TEXT.strip("\n") + "\n"   # so the line that fired is no longer the last one
+                                        fc_at = len(ew_text)
+                                        break
+                                    print("[strata] early wrap: the thinking says the answer is ready (" + repr(ew_text.rstrip().rsplit(chr(10), 1)[-1][:80]) + "): closing the thinking", flush=True)
+                                    wrap = True
+                                    break
                                 if budget and (parser.state == "reasoning" or getattr(parser, "reasoning_now", False)):
                                     thought += 1
                                     # at a clean point: no tag held back, no character split across tokens
@@ -6865,6 +7419,38 @@ class Service:
                                   "reads its prompt from the start", flush=True)
                             finish = "length"
                             break
+                        if rewind_to is not None and not cancel.is_set() and n < max_new:
+                            cut_tok, cut_chr, kind, cut_line = rewind_to
+                            rewind_to = None
+                            full = list(prompt) + list(seg)
+                            drop = len(raw_ids) - cut_tok                   # generated ids after the cut
+                            if 0 < drop <= len(seg) + len(raw_ids) and drop < len(full):
+                                line = {"rescan": REWIND_RESCAN_LINE, "resum": REWIND_RESUM_LINE}.get(kind, REWIND_TRANSCRIBE_LINE)
+                                steer = self.tok.encode(line.strip() + "\n", parse_special=False)
+                                kept_text = rwd_text[:cut_chr]
+                                del raw_ids[cut_tok:]
+                                prompt = full[:len(full) - drop] + steer
+                                rwd_n += 1
+                                print(f"[strata] rewind: {kind} at thinking line {cut_line}: {drop} tokens cut, the engine "
+                                      f"reads the kept thinking again and goes on ({rwd_n})", flush=True)
+                                n -= drop                             # the cut ids are no longer generated: their room comes back
+                                for t in steer:                       # the line goes out as thinking, like the model's own
+                                    n += 1                            # (counted like any id in the prompt it continues from)
+                                    raw_ids.append(t)
+                                    evs = cut(parser.feed(detok.push(t)))
+                                    for ev in evs:
+                                        yield "event", ev
+                                kept_text += line.strip() + "\n"
+                                if EARLY_WRAP:
+                                    ew_text = (ew_text[:cut_chr] + line.strip() + "\n") if len(ew_text) >= cut_chr else ew_text
+                                cuts_so_far = rwd.cuts
+                                rwd = RewindWatch(self.tok.decode(ids))
+                                rwd.feed(kept_text)
+                                rwd.cuts = cuts_so_far
+                                rwd_text = kept_text
+                                rwd_line_tok, rwd_line_chr = rwd_line_tok[:cut_line], rwd_line_chr[:cut_line]
+                                rwd_line_tok.append(len(raw_ids)); rwd_line_chr.append(len(rwd_text))
+                                continue
                         if recover_prompt is not None and not cancel.is_set() and n < max_new:
                             recovery_count += 1
                             # Only the two settings that keep the same words coming are raised (temperature to at
@@ -6993,14 +7579,16 @@ class Service:
                                     finish = "length"
                                     continue
                             break
-                        if not (wrap or opens) or cancel.is_set():
+                        if not (wrap or opens or nudge_text) or cancel.is_set():
                             break
                         # #123: the thinking reached reasoning_budget_tokens.  Close it the way the model would (a
                         # short wrap-up and </think>) and let it answer: the next pass's prompt is this one plus what
                         # was generated plus the wrap-up, so the engine continues from the prefix it already holds.
                         # A forced call (tool_choice) is opened the same way: after the wrap-up, or where the
                         # thinking ended, after the blank line the template puts before a call.
-                        if wrap:
+                        if nudge_text:
+                            text, nudge_text = nudge_text, None
+                        elif wrap:
                             wraps += 1
                             reached, opener = thought, ""
                             if self.inkling and INKLING_REWRAP_BUDGET > 0 and budget:
@@ -7013,7 +7601,7 @@ class Service:
                                     opener = INKLING_ANSWER_OPENER
                             else:
                                 budget = st["thinking_budget"] = None
-                            text = (getattr(parser, "wrap_up", None) or REASONING_WRAP_UP.replace(THINK_END, self.think_end)) + opener + (force or "")
+                            text = (getattr(parser, "wrap_up", None) or ("\n\n" + WRAP_TEXT.strip() + "\n" + self.think_end + "\n\n")) + opener + (force or "")
                         else:
                             text = "\n" * (2 - (len(tail) - len(tail.rstrip("\n")))) + force
                         force = None

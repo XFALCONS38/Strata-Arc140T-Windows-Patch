@@ -36,6 +36,7 @@
 #include "strata/core/ep_mem.hpp"
 #include "strata/kernels/ep_kernels.hpp"
 #include "strata/kernels/iq_kernels.hpp"
+#include "strata/kernels/nib4.hpp"
 #include "strata/kernels/expert_staging.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/hadamard.hpp"
@@ -1841,6 +1842,7 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                              (long long) ep_cfg_.blob1, pl1, (long long) capx, ep_q_, ep_plan_err1_);
             const int64_t ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
             const auto& f = strata::kernels::cpu::expert_layout().fmt[(size_t) l];
+            strata::nib4::guard(l, "expert parallel (the peer's slots)");   // STRATA_EXP_NIB4
             NativeExpertLayout L = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
             if (f.had_d) { L.had_block = f.had_block; L.d_signs = ep_had_sh1_; }
             native_expert_grouped(L, (const unsigned long long*) (pl1 + ptr_off), pl1 + 4, pl1, pl1 + 4 + capx + 1,
@@ -1904,6 +1906,9 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
 #endif
                 NativeExpertLayout L = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
                 if (f.had_d) { L.had_block = f.had_block; L.d_signs = had_sh_; }   // APR: h is rotated in there
+                // STRATA_EXP_NIB4: the VRAM groups of a converted layer point at 4-bit slots; the PCIe share (p_ptr2)
+                // reads GGUF blobs from host memory and keeps the GGUF layout
+                if (strata::nib4::layer(l).on() && gp == p_ptr) L = strata::nib4::kernel_layout(l, f);
                 if(b60_single_actor_requested()&&b60_layout_requested()){
                     if(!lean||gy!=0)throw std::logic_error("B60 single staging needs the complete device plan");
                     b60_stage_single_experts(const_cast<unsigned long long*>(gp),gn,int(cap),f.gu_type,size_t(f.up_off),size_t(f.down_off),size_t(f.bytes),cs);
@@ -2273,6 +2278,7 @@ std::string Verifier::expert_replay_report() {
     const auto& f = lay.fmt[(size_t) l];
     strata::kernels::NativeExpertLayout L = strata::kernels::native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
     if (f.had_d) { L.had_block = f.had_block; L.d_signs = had_sh_; }
+    if (strata::nib4::layer(l).on()) L = strata::nib4::kernel_layout(l, f);   // STRATA_EXP_NIB4: the plan points at 4-bit slots
     dpct::queue_ptr q = cs_;
     q->wait();
     int32_t groups = 0;
