@@ -45,6 +45,7 @@
 #include "strata/kernels/ple.hpp"
 #include "strata/kernels/native_ple_postops.hpp"
 #include "strata/kernels/iq_kernels.hpp"
+#include "strata/kernels/nib4.hpp"
 #include "strata/kernels/iq_dequant_expert.hpp"
 #include "strata/kernels/dequant_bf16.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
@@ -216,6 +217,30 @@ namespace strata::prefill {
 namespace {
 
 using Clock = std::chrono::steady_clock;
+
+// STRATA_EXP_NIB4 (strata/kernels/nib4.hpp): a resident expert of a converted layer holds 4-bit gate/up codes, so the
+// prompt path gets its GGUF blob rebuilt (byte for byte the file's) into a ring of device buffers and runs its kernels
+// on that, as before.  Everything is on the prompt path's one in-order queue, and the ring (64) is longer than any
+// group the path holds before its launches (kXmxGroupMax 16, MMQ_GROUP 16, the FP16 pairs), so a buffer is read
+// before it is written again.
+const uint8_t* nib4_stage(int64_t l, const uint8_t* slot, dpct::queue_ptr q) {
+    constexpr int kRing = 64;
+    static uint8_t* buf = nullptr;
+    static size_t stride = 0;
+    static int next = 0;
+    const auto& lay = strata::kernels::cpu::expert_layout();
+    const auto& f = lay.fmt[(size_t) l];
+    if (buf == nullptr) {
+        stride = ((size_t) lay.max_blob + 255) / 256 * 256;
+        buf = sycl::malloc_device<uint8_t>((size_t) kRing * stride, *q);
+        if (buf == nullptr) { std::fprintf(stderr, "strata: STRATA_EXP_NIB4: the prompt path's rebuild ring could not be allocated\n"); std::abort(); }
+        std::fprintf(stderr, "strata: STRATA_EXP_NIB4: the prompt path rebuilds converted experts' GGUF blobs (%d x %zu KiB ring)\n",
+                     kRing, stride >> 10);
+    }
+    uint8_t* dst = buf + (size_t) (next++ % kRing) * stride;
+    strata::nib4::rebuild(l, f, slot, dst, q);
+    return dst;
+}
 
 // 0.1.48, A750 deadlock: SYCL has no cudaHostRegister, so the expert arena is ordinary pageable memory even where the engine
 // calls it "pinned" (pinned.dp.cpp registers nothing).  A DMA straight from it, `copy->memcpy(stage, arena_ptr, 2.3 MB)`, makes the
@@ -5282,6 +5307,7 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                                     b.blob[e - b.e0] = m.stage_dev[k % (size_t) m.ring];
                                     ++k;
                                 } else {                  // not streamed: resident (the walk streams all others)
+                                    strata::nib4::guard(l, "the fused int8 prompt path (STRATA_PF_FUSED=1)");
                                     b.blob[e - b.e0] = m.cache->device_slot(m.host_res[(size_t) l * m.g->n_expert + e]);
                                     // counted whether routed or not (the routing stays on the GPU): at a streamed
                                     // chunk's size (>= 1024 tokens x 10 of 512) nearly every expert is routed
@@ -6475,6 +6501,10 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                         const uint8_t* xg_d[strata::kernels::kXmxGroupMax];
                         int32_t xg_c[strata::kernels::kXmxGroupMax];
                         int xg_slots[strata::kernels::kXmxGroupMax];
+                        // STRATA_EXP_NIB4: the held group is resident 4-bit slots (xg_slot = each slot's start), read
+                        // by the fused grouped XMX straight from the codes; any other route rebuilds their GGUF blobs
+                        const uint8_t* xg_slot[strata::kernels::kXmxGroupMax];
+                        bool xg_nib = false;
                         int xg_n = 0, xg_ns = 0;
                         int64_t xg_r0 = 0;
 #ifdef STRATA_HAS_TLA_EXPERT_GU
@@ -6631,6 +6661,34 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                             const auto& f = lay.fmt[(size_t) l];
                             int64_t nr = 0;
                             for (int i = 0; i < xg_n; ++i) nr += xg_c[i];
+                            // STRATA_EXP_NIB4: a group of 4-bit slots takes the fused grouped XMX with the 4-bit
+                            // types; a route that reads GGUF blocks (int8, the FP16 chain above ~200 rows per expert)
+                            // gets the rebuilt blobs, as before
+                            int gt = f.gu_type, dt = f.d_type;
+                            if (xg_nib) {
+                                static const int nib_rows_max = [] {
+                                    const char* v = std::getenv("STRATA_PF_XMX_ROWS");
+                                    return v ? std::atoi(v) : 200;
+                                }();
+                                if (!(i8on || fp16_group) && nr / xg_n < nib_rows_max) {
+                                    const auto Lk = strata::nib4::kernel_layout(l, f);
+                                    gt = Lk.gu_type;
+                                    dt = Lk.d_type;
+                                    if (static bool said = false; !said) {
+                                        said = true;
+                                        std::fprintf(stderr, "strata: STRATA_EXP_NIB4: the prompt path reads converted experts' "
+                                                             "4-bit codes directly (fused grouped XMX)\n");
+                                    }
+                                } else {
+                                    for (int i = 0; i < xg_n; ++i) {
+                                        const uint8_t* rb = nib4_stage(l, xg_slot[i], m.cs);
+                                        xg_g[i] = rb;
+                                        xg_u[i] = rb + f.up_off;
+                                        xg_d[i] = rb + f.down_off;
+                                    }
+                                }
+                                xg_nib = false;
+                            }
                             if (i8on || fp16_group) {
                                 // STRATA_PREFILL_MMQ=1: always; =auto: while the group's mean rows per expert are under the crossover
                                 // measured on this GPU (i8_calibrate); a group above it takes the FP16 chain below
@@ -6812,12 +6870,12 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                             }();
                             if (nr / xg_n < xg_max) {
                                 pt.mark(kPfGemmGU, cs);
-                                strata::kernels::iq_xmx_grouped(f.gu_type, xg_g, xg_u, xg_c, xg_n, m.Xs + xg_r0 * N,
+                                strata::kernels::iq_xmx_grouped(gt, xg_g, xg_u, xg_c, xg_n, m.Xs + xg_r0 * N,
                                                                 gate_rows(xg_r0), kFF2, (int) N, m.cs);
                                 swiglu_interleaved(gate_rows(xg_r0), m.Hh + xg_r0 * kFF, nr, m.cs);
                                 had_h(xg_r0, nr);
                                 pt.mark(kPfGemmD, cs);
-                                strata::kernels::iq_xmx_grouped(f.d_type, xg_d, nullptr, xg_c, xg_n, m.Hh + xg_r0 * kFF,
+                                strata::kernels::iq_xmx_grouped(dt, xg_d, nullptr, xg_c, xg_n, m.Hh + xg_r0 * kFF,
                                                                 m.Dm + xg_r0 * N, (int) N, kFF, m.cs);
                             } else {
                                 int64_t o = xg_r0;
@@ -6851,6 +6909,13 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                                            int slot) -> bool {
                             try {
                         const int32_t e = order[j];
+                        // STRATA_EXP_NIB4: a resident slot of a converted layer -> its GGUF blob, rebuilt (a staged
+                        // blob, slot >= 0, came from the file and is GGUF already)
+                        // nib_direct: the fused grouped XMX will read the slot's 4-bit codes (xflush decides per group,
+                        // and rebuilds the blobs itself if the group takes another route)
+                        const bool nib_slot = slot < 0 && strata::nib4::layer(l).on();
+                        const bool nib_direct = nib_slot && xmx2_only && !fp16_group && !use_mmq;
+                        if (nib_slot && !nib_direct) blob_dev = nib4_stage(l, blob_dev, m.cs);
                             pt.mark(kPfDequant, cs);
 #ifdef STRATA_HAS_TLA_EXPERT_GU
                             const bool group_wide = use_wide && slot < 0 && aligned_expert(blob_dev);
@@ -6958,10 +7023,20 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                             }
                             if (xmx2 || fp16_group) {
                                 const auto& f = lay.fmt[(size_t) l];
-                                if (xg_n == 0) xg_r0 = m.off[(size_t) e];
-                                xg_g[xg_n] = blob_dev;
-                                xg_u[xg_n] = blob_dev + f.up_off;
-                                xg_d[xg_n] = blob_dev + f.down_off;
+                                // a group holds one format: a 4-bit slot after GGUF blobs (or the reverse) closes it
+                                if (xg_n > 0 && xg_nib != nib_direct) xflush();
+                                if (xg_n == 0) { xg_r0 = m.off[(size_t) e]; xg_nib = nib_direct; }
+                                if (nib_direct) {
+                                    const auto Lk = strata::nib4::kernel_layout(l, f);
+                                    xg_slot[xg_n] = blob_dev;
+                                    xg_g[xg_n] = blob_dev;
+                                    xg_u[xg_n] = blob_dev + Lk.up_off;
+                                    xg_d[xg_n] = blob_dev + Lk.down_off;
+                                } else {
+                                    xg_g[xg_n] = blob_dev;
+                                    xg_u[xg_n] = blob_dev + f.up_off;
+                                    xg_d[xg_n] = blob_dev + f.down_off;
+                                }
                                 xg_c[xg_n] = m.cnt[(size_t) e];
                                 ++xg_n;
                                 if (slot >= 0) xg_slots[xg_ns++] = slot;

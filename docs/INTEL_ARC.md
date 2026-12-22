@@ -203,6 +203,12 @@ RAM. On both Linux (#6448) and Windows (#4712) the engine plans such a GPU as on
 > a code prompt and 20.4 on the answer to a 6K prompt (19.1 and 13.3 before this planning, with a cache of 8,400-13,400 slots
 > and a 19-25 GiB mirror). A 6K prompt is read at about 335 tok/s, against about 394 before.
 
+### Windows: an integrated Arc 140T (added in this fork)
+
+> **Not part of upstream Strata.** This subsection was added by an unofficial patch (branch `arc-140t`) on top of Strata.
+> Windows support for the integrated Arc 140T of Core Ultra 200H laptops, for Qwen4-35B-A3B (UD-IQ3_XXS) only, the changes, setup and all measurements are in
+> [engine/sycl/windows/arc140t/README.md](../engine/sycl/windows/arc140t/README.md).
+
 ## Windows
 
 `strata-inkling` (`engine/src/inkling2`) builds and runs natively on Windows 11 with Visual Studio 2022 Build Tools and the Intel oneAPI DPC++ compiler (`icx` 2026.1 or newer, plus `ocloc` for Battlemage AOT targets). No oneMKL installation is needed (`-DSTRATA_SYCL_NO_ONEMKL=ON`): all dense, MoE (`.strata` SQ-20 and GGUF `IQ3_S` / `GSQ-RCO` / `UD-Q4_K_XL`), FlashPrefill, Split-K FlashDecoding, and VNNI `joint_matrix` XMX kernels are native `SG16` / `SG32` SYCL.

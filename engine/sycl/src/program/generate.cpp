@@ -69,6 +69,7 @@ namespace strata::prefill { void set_nonresident_share(double share); }   // SYC
 #include "strata/kernels/cpu/hadamard.hpp"
 #include "strata/kernels/ngram.hpp"
 #include "strata/kernels/iq_kernels.hpp"
+#include "strata/kernels/nib4.hpp"
 #include "strata/kernels/s2_expert_grouped.hpp"
 #include "strata/kernels/sampler.hpp"
 #include "strata/kernels/verify_kernels.hpp"
@@ -95,6 +96,7 @@ namespace strata::prefill { void set_nonresident_share(double share); }   // SYC
 #include "strata/spec/window_rule.hpp"
 #include "strata/prefill/prefill.hpp"
 #include "strata/prefill/fit_out_rule.hpp"
+#include "strata/prefill/xmx_moe.hpp"
 namespace strata::prefill { bool set_ep_peer(Prefill& pf, int device, core::ExpertCache* cache, std::string& err); }   // SYCL port: prefill.cpp
 #include "strata/platform/aux_cpus.hpp"
 #include "strata/platform/memory.hpp"
@@ -144,6 +146,7 @@ namespace strata::prefill { bool set_ep_peer(Prefill& pf, int device, core::Expe
 #include <deque>
 #include <map>
 #include <mutex>
+#include <random>
 #include <optional>
 #include <new>
 #include <charconv>
@@ -4592,6 +4595,18 @@ int main(int argc, char **argv) try {
             const char* iv = std::getenv("STRATA_KV_GROW_INIT");
             strata::core::qsa_set_kv_elastic(on, iv != nullptr && std::atoll(iv) > 0 ? std::atoll(iv) : 16384);
             strata::core::ExpertCache::set_vmm(on);
+            // igpu-exp: STRATA_EXP_CACHE_VMM=1 - the expert cache as one Level Zero VMM range of 2 MiB physical chunks
+            // (no elastic K/V): the same bytes behind a coarser GPU mapping (--qwen4pool: 2 MiB chunks read the
+            // experts ~25% faster than one malloc_device arena on the Arc 140T)
+            if (!on && !o.vram_elastic) {
+                const char* xv = std::getenv("STRATA_EXP_CACHE_VMM");
+                if (xv != nullptr && xv[0] == '1') {
+                    const bool avail = strata::core::vmm_available();
+                    strata::core::ExpertCache::set_vmm(avail);
+                    std::fprintf(stderr, "strata generate: STRATA_EXP_CACHE_VMM: expert cache on %s\n",
+                                 avail ? "Level Zero VMM chunks" : "malloc_device (VMM is not available)");
+                }
+            }
         }
         strata::core::SharedKvSessionConfig main_skv_cfg{};
         const strata::core::SharedKvSessionConfig* main_skv_ptr = nullptr;
@@ -5540,9 +5555,33 @@ int main(int argc, char **argv) try {
         const size_t keep_free = ((size_t) o.vram_reserve_mib << 20) + (size_t) pipe_first;
         size_t free_room = free_b > keep_free ? free_b - keep_free : 0;
         const uint64_t cap = std::min<uint64_t>(budget, (uint64_t) free_room);
+        // STRATA_EXP_NIB4 (strata/kernels/nib4.hpp): IQ3_XXS gate/up slots as 4-bit codes, as many layers as fit the
+        // same cap.  Only when every expert of the profile is resident and nothing borrows or swaps a slot (the paths
+        // that copy GGUF bytes into slots are not taught the 4-bit form).
+        if (strata::nib4::asked()) {
+            std::vector<int64_t> per_layer((size_t) g.n_layers, 0);
+            uint64_t raw_total = 0;
+            for (const auto& pr : profile) {
+                raw_total += (lay.blob_bytes(pr.first) + 255) / 256 * 256;
+                if (pr.first >= 0 && pr.first < g.n_layers) ++per_layer[(size_t) pr.first];
+            }
+            const char* why = lay.sk ? "a Q4S pack"
+                            : pf_borrow ? "the prompt path borrows cache slots (a loan copies GGUF bytes back)"
+                            : multi_gpu ? "a layer split"
+                            : (int64_t) profile.size() < g.n_layers * g.n_expert ? "the profile does not hold every expert"
+                            : raw_total > cap ? "not every expert fits the cache even in GGUF form"
+                            : nullptr;
+            if (why != nullptr) {
+                std::fprintf(stderr, "strata generate: STRATA_EXP_NIB4 is off for this start: %s\n", why);
+            } else {
+                strata::nib4::plan(lay, strata::core::kCompiledGeometry.n_embd, strata::core::kCompiledGeometry.n_ff, per_layer,
+                                   (int64_t) (cap - raw_total));
+                std::fprintf(stderr, "strata generate: STRATA_EXP_NIB4: %s\n", strata::nib4::st().note.c_str());
+            }
+        }
         for (const auto& pr : profile) {
 #if defined(STRATA_HAVE_Q4S)
-            const uint64_t eb = lay.blob_bytes(pr.first, pr.second);
+            const uint64_t eb = lay.sk ? lay.blob_bytes(pr.first, pr.second) : strata::nib4::slot_bytes(pr.first);
             const uint64_t b = (eb + 255) / 256 * 256;
             if (used + b > cap) break;
             used += b;
@@ -5864,18 +5903,39 @@ int main(int argc, char **argv) try {
                 std::atomic<size_t> next{0};
                 std::atomic<bool> ok{true};
                 std::vector<std::thread> ts;
+                std::mutex nib_mu;
+                std::string nib_err;
                 for (int t = 0; t < nthreads; ++t)
                     ts.emplace_back([&] {
+                        std::vector<uint8_t> raw;   // STRATA_EXP_NIB4: the GGUF blob, encoded into the batch slot image
                         for (size_t j; (j = next.fetch_add(1)) < n;) {
                             const Fill& f = fills[b0 + j];
-                            if (!gguf_src.read_into(f.l, f.e, set + j * blob_cap, blob_cap)) ok = false;
+                            if (!strata::nib4::layer(f.l).on()) {
+                                if (!gguf_src.read_into(f.l, f.e, set + j * blob_cap, blob_cap)) ok = false;
+                                continue;
+                            }
+                            raw.resize(blob_cap);
+                            std::string e;
+                            if (strata::nib4::layer(f.l).slot_bytes > blob_cap ||
+                                !gguf_src.read_into(f.l, f.e, raw.data(), blob_cap) ||
+                                !strata::nib4::encode(f.l, lay.fmt[(size_t) f.l], raw.data(), set + j * blob_cap, e)) {
+                                std::lock_guard<std::mutex> lk(nib_mu);
+                                if (nib_err.empty())
+                                    nib_err = "layer " + std::to_string(f.l) + " expert " + std::to_string(f.e) + ": " +
+                                              (e.empty() ? "the read or the slot size" : e);
+                                ok = false;
+                            }
                         }
                     });
                 for (auto& t : ts) t.join();
+                if (!nib_err.empty()) {
+                    std::fprintf(stderr, "strata generate: STRATA_EXP_NIB4: the 4-bit transcode failed (%s) - stopping\n", nib_err.c_str());
+                    return 1;
+                }
                 if (!ok) { read_ok = false; break; }
                 for (size_t j = 0; j < n; ++j) {
                     const Fill& f = fills[b0 + j];
-                    const size_t nb = (size_t) lay.blob_bytes(f.l);
+                    const size_t nb = (size_t) strata::nib4::slot_bytes(f.l);
                     done[k % 2] = q.memcpy(xcache.device_slot(f.slot), set + j * blob_cap, nb);
                     fill_bytes += nb;
                 }
@@ -5948,6 +6008,11 @@ int main(int argc, char **argv) try {
 #if defined(STRATA_HAVE_Q4S)
         bool queued_parts_used = false;
 #endif
+        if (!piped && strata::nib4::any_on()) {
+            std::fprintf(stderr, "strata generate: STRATA_EXP_NIB4 needs the pipelined GGUF fill (--stream-experts, no "
+                                 "STRATA_FILL_SERIAL) - stopping\n");
+            return 1;
+        }
         for (int64_t i = 0; i < want && !piped; ++i) {
             if (!per_layer && srcp == &src && src.unbuffered() && i % 64 == 0) {
                 if (ahead.valid()) ahead.get();
@@ -6013,12 +6078,141 @@ int main(int argc, char **argv) try {
         // **AND ONE SLOT IS READ BACK AND COMPARED.**  A residency table that is right about indices and wrong
         // about bytes produces a plausible token, which is this project's most expensive failure mode; the
         // cache's own `verify_slot` is the check and it costs one 1.38 MB D2H at startup.
-        if (prefilled > 0 && !xcache.verify_slot(xcache.slot_of(profile[0].first, profile[0].second),
-                                srcp->blob(profile[0].first, profile[0].second), err,
+        // STRATA_EXP_NIB4: three converted layers x three experts - the GGUF blob rebuilt from the slot must be the file's,
+        // byte for byte, and the expert's output from the 4-bit slot must be the GGUF kernel's, bit for bit (5 and 3
+        // tokens: the 4-, 2- and 1-entry paths of the gate/up kernel).  Anything else stops the start.
+        if (prefilled > 0 && strata::nib4::any_on()) {
+            sycl::queue& nq = dpct::get_in_order_queue();
+            const auto& nlay = strata::kernels::cpu::expert_layout();
+            std::vector<int64_t> ls;
+            for (int64_t l = 0; l < g.n_layers; ++l)
+                if (strata::nib4::layer(l).on()) ls.push_back(l);
+            const int64_t picks[3] = {ls.front(), ls[ls.size() / 2], ls.back()};
+            const int64_t exps[3] = {0, 137 % g.n_expert, g.n_expert - 1};
+            std::mt19937 nrng(7);
+            int checked = 0, checked_pf = 0;
+            for (const int64_t l : picks)
+                for (const int64_t e : exps) {
+                    const auto& f = nlay.fmt[(size_t) l];
+                    const int32_t slot = xcache.slot_of(l, e);
+                    std::string why;
+                    const size_t rb = (size_t) f.bytes, cap = (size_t) nlay.max_blob;
+                    std::vector<uint8_t> want(cap), got(rb);
+                    uint8_t* tmp = nullptr;
+                    if (slot < 0) why = "the expert is not resident";
+                    else if (!gguf_src.read_into(l, e, want.data(), cap)) why = "the GGUF read";
+                    else {
+                        tmp = sycl::malloc_device<uint8_t>(rb, nq);
+                        strata::nib4::rebuild(l, f, xcache.device_slot(slot), tmp, &nq);
+                        nq.memcpy(got.data(), tmp, rb).wait();
+                        size_t nd = 0;
+                        for (size_t x = 0; x < rb; ++x) nd += want[x] != got[x];
+                        if (nd != 0) why = std::to_string(nd) + " bytes of the rebuilt GGUF blob differ from the file";
+                    }
+                    for (const int nent : {5, 3}) {
+                        if (!why.empty()) break;
+                        const int64_t ne = f.n_embd, xb = ne / 32;
+                        std::vector<uint8_t> hx((size_t) (nent * xb * 36));
+                        for (int64_t blk = 0; blk < nent * xb; ++blk) {
+                            uint8_t* p = hx.data() + blk * 36;
+                            int sum = 0;
+                            for (int i = 0; i < 32; ++i) { const int8_t v = (int8_t) ((int) (nrng() % 255) - 127); p[4 + i] = (uint8_t) v; sum += v; }
+                            const sycl::half d = (sycl::half) (0.001f + 0.0001f * (float) (nrng() % 50));
+                            const sycl::half s = (sycl::half) ((float) d * (float) sum);
+                            std::memcpy(p, &d, 2);
+                            std::memcpy(p + 2, &s, 2);
+                        }
+                        std::vector<int32_t> hmeta;   // start[2], n_groups, dst[nent], tok[nent]
+                        hmeta.push_back(0); hmeta.push_back(nent); hmeta.push_back(1);
+                        for (int i = 0; i < nent; ++i) hmeta.push_back(i);
+                        for (int i = 0; i < nent; ++i) hmeta.push_back(i);
+                        const size_t scr = strata::kernels::native_expert_scratch_bytes(nent, f.n_ff);
+                        uint8_t* dx = sycl::malloc_device<uint8_t>(hx.size(), nq);
+                        int32_t* dm = sycl::malloc_device<int32_t>(hmeta.size(), nq);
+                        unsigned long long* dp = sycl::malloc_device<unsigned long long>(2, nq);
+                        uint8_t* ds = sycl::malloc_device<uint8_t>(scr, nq);
+                        float* oa = sycl::malloc_device<float>((size_t) (nent * ne), nq);
+                        float* ob = sycl::malloc_device<float>((size_t) (nent * ne), nq);
+                        const unsigned long long hp[2] = {(unsigned long long) (uintptr_t) tmp,
+                                                          (unsigned long long) (uintptr_t) xcache.device_slot(slot)};
+                        nq.memcpy(dx, hx.data(), hx.size());
+                        nq.memcpy(dm, hmeta.data(), hmeta.size() * 4);
+                        nq.memcpy(dp, hp, sizeof hp);
+                        nq.memset(oa, 0, (size_t) (nent * ne) * 4);
+                        nq.memset(ob, 0xFF, (size_t) (nent * ne) * 4).wait();
+                        const auto La = strata::kernels::native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
+                        const auto Lb = strata::nib4::kernel_layout(l, f);
+                        strata::kernels::native_expert_grouped(La, dp, dm, dm + 2, dm + 3, dm + 3 + nent, 1, nent, dx, ds, oa, &nq);
+                        strata::kernels::native_expert_grouped(Lb, dp + 1, dm, dm + 2, dm + 3, dm + 3 + nent, 1, nent, dx, ds, ob, &nq);
+                        std::vector<float> ha((size_t) (nent * ne)), hb(ha.size());
+                        nq.memcpy(ha.data(), oa, ha.size() * 4);
+                        nq.memcpy(hb.data(), ob, hb.size() * 4).wait();
+                        size_t nd = 0;
+                        for (size_t x = 0; x < ha.size(); ++x) nd += std::memcmp(&ha[x], &hb[x], 4) != 0;
+                        if (nd != 0) why = std::to_string(nd) + " of " + std::to_string(ha.size()) + " outputs of the 4-bit kernel differ from the GGUF kernel's (" + std::to_string(nent) + " tokens)";
+                        for (void* p : {(void*) dx, (void*) dm, (void*) dp, (void*) ds, (void*) oa, (void*) ob}) sycl::free(p, nq);
+                    }
+                    // the prompt path's fused grouped XMX (STRATA_PF_XMX=2): the rebuilt GGUF blob vs the slot's 4-bit
+                    // codes, gate/up then down, 37 rows (a partial tile), bit for bit
+                    if (why.empty() && strata::prefill::xmx::mode() == 2) {
+                        const auto Lb = strata::nib4::kernel_layout(l, f);
+                        const int rows = 37;
+                        const int64_t ne = f.n_embd, nff = f.n_ff, wide = std::max<int64_t>(2 * nff, ne);
+                        std::vector<uint16_t> hxh((size_t) (rows * wide));
+                        for (auto& v : hxh) {
+                            const sycl::half h = (sycl::half) (((float) (nrng() % 2001) - 1000.0f) / 1000.0f);
+                            std::memcpy(&v, &h, 2);
+                        }
+                        uint16_t* xh = sycl::malloc_device<uint16_t>(hxh.size(), nq);
+                        float* ya = sycl::malloc_device<float>((size_t) (rows * wide), nq);
+                        float* yb = sycl::malloc_device<float>((size_t) (rows * wide), nq);
+                        nq.memcpy(xh, hxh.data(), hxh.size() * 2).wait();
+                        const int32_t cnt1[1] = {rows};
+                        const uint8_t* sl = xcache.device_slot(slot);
+                        for (int part = 0; part < 2 && why.empty(); ++part) {
+                            const bool gup = part == 0;
+                            const int Nn = gup ? (int) (2 * nff) : (int) ne, Kk = gup ? (int) ne : (int) nff;
+                            const uint8_t* aa[1] = {gup ? tmp : tmp + f.down_off};
+                            const uint8_t* au[1] = {tmp + f.up_off};
+                            const uint8_t* ba[1] = {gup ? sl : sl + Lb.down_off};
+                            const uint8_t* bu[1] = {sl + Lb.up_off};
+                            const size_t ny = (size_t) rows * Nn;
+                            nq.memset(ya, 0, ny * 4);
+                            nq.memset(yb, 0xFF, ny * 4).wait();
+                            strata::kernels::iq_xmx_grouped(gup ? f.gu_type : f.d_type, aa, gup ? au : nullptr, cnt1, 1, xh, ya, Nn, Kk, &nq);
+                            strata::kernels::iq_xmx_grouped(gup ? Lb.gu_type : Lb.d_type, ba, gup ? bu : nullptr, cnt1, 1, xh, yb, Nn, Kk, &nq);
+                            std::vector<float> ha(ny), hb(ny);
+                            nq.memcpy(ha.data(), ya, ny * 4);
+                            nq.memcpy(hb.data(), yb, ny * 4).wait();
+                            size_t nd = 0;
+                            for (size_t x = 0; x < ny; ++x) nd += std::memcmp(&ha[x], &hb[x], 4) != 0;
+                            if (nd != 0)
+                                why = std::to_string(nd) + " of " + std::to_string(ny) + " outputs of the prompt path's 4-bit " +
+                                      (gup ? "gate/up" : "down") + " product differ from the GGUF one";
+                        }
+                        for (void* p : {(void*) xh, (void*) ya, (void*) yb}) sycl::free(p, nq);
+                        ++checked_pf;
+                    }
+                    if (tmp != nullptr) sycl::free(tmp, nq);
+                    if (!why.empty()) {
+                        std::fprintf(stderr, "strata generate: STRATA_EXP_NIB4: check failed at layer %lld expert %lld: %s - stopping\n",
+                                     (long long) l, (long long) e, why.c_str());
+                        return 1;
+                    }
+                    ++checked;
+                }
+            std::fprintf(stderr, "strata generate: STRATA_EXP_NIB4: %d converted experts checked: the rebuilt GGUF blobs are the "
+                                 "file's and the 4-bit kernel's outputs are the GGUF kernel's, bit for bit (%d also on the "
+                                 "prompt path's fused XMX)\n", checked, checked_pf);
+        }
+        int64_t vfy = 0;   // the slot the check below reads back: the first pair of a layer that keeps GGUF blocks
+        while (vfy + 1 < (int64_t) profile.size() && strata::nib4::layer(profile[(size_t) vfy].first).on()) ++vfy;
+        if (prefilled > 0 && !xcache.verify_slot(xcache.slot_of(profile[(size_t) vfy].first, profile[(size_t) vfy].second),
+                                srcp->blob(profile[(size_t) vfy].first, profile[(size_t) vfy].second), err,
 #if defined(STRATA_HAVE_Q4S)
-                                (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(profile[0].first, profile[0].second))) {
+                                (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(profile[(size_t) vfy].first, profile[(size_t) vfy].second))) {
 #else
-                                (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(profile[0].first))) {
+                                (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(profile[(size_t) vfy].first))) {
 #endif
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
@@ -7742,6 +7936,7 @@ int main(int argc, char **argv) try {
                 const int64_t layer = oi / g.n_expert;
 #if defined(STRATA_HAVE_Q4S)
                 const int64_t ex = oi % g.n_expert;
+                strata::nib4::guard(layer, "the elastic K/V slot move");   // STRATA_EXP_NIB4: no GGUF bytes into a 4-bit slot
                 const uint64_t eb = lay.blob_bytes(layer, ex);
 #endif
                 int32_t vi = -1;
@@ -7910,6 +8105,7 @@ int main(int argc, char **argv) try {
 #if defined(STRATA_HAVE_Q4S)
                 const uint64_t eb = lay.blob_bytes(l, e);
                 if (host_res[i] >= 0 || eb > room) continue;
+                strata::nib4::guard(l, "a slot refill");   // STRATA_EXP_NIB4: no GGUF bytes into a 4-bit slot
                 strata::core::BlobPart parts[4];
                 const int np = srcp->blob_parts(l, e, parts);
                 if (np > 0) {
@@ -8444,7 +8640,15 @@ int main(int argc, char **argv) try {
             // First by arithmetic: a prompt path without a loan allocates its buffers, so the chunk must leave
             // headroom on that device (a chunk that fits to the last MiB left hipBLAS nothing: its GEMMs then
             // failed to launch on gfx1201 and the prompt hung).  `bytes_needed` is the same count `init` makes.
-            const int64_t kHeadroom = 512ll << 20;
+            // STRATA_PREFILL_HEADROOM_MIB: the margin in MiB (0..8192; anything else keeps 512, the default)
+            int64_t kHeadroom = 512ll << 20;
+            if (const char* hv = std::getenv("STRATA_PREFILL_HEADROOM_MIB")) {
+                char* hend = nullptr;
+                const long long hm = std::strtoll(hv, &hend, 10);
+                if (hend != hv && *hend == '\0' && hm >= 0 && hm <= 8192) kHeadroom = (int64_t) hm << 20;
+                else std::fprintf(stderr, "strata serve: STRATA_PREFILL_HEADROOM_MIB=%s is not a whole number 0-8192: using 512\n", hv);
+            }
+            std::fprintf(stderr, "strata serve: prompt chunk headroom %lld MiB\n", (long long) (kHeadroom >> 20));
             auto own_fits = [&](int64_t c, int &dev_out, int64_t &need_out,
                                 int64_t &free_out) -> bool {
                 try {
@@ -8495,6 +8699,7 @@ int main(int argc, char **argv) try {
                     o.prefill_chunk = c;
                 }
             }
+            std::fprintf(stderr, "strata serve: prompt chunk %lld tokens\n", (long long) o.prefill_chunk);
         }
         for (;;) {
             const int r = init_prompt_paths();
@@ -10018,6 +10223,7 @@ int main(int argc, char **argv) try {
                 const strata::core::OnDevice on(gs ? gs->dev : -1);
                 auto& dst_cache = gs ? gs->cache : xcache;
                 const size_t eb = (size_t) strata::kernels::cpu::expert_layout().blob_bytes(s.layer, s.in);
+                strata::nib4::guard(s.layer, "the adaptive tier (swap)");   // STRATA_EXP_NIB4: no GGUF bytes into a 4-bit slot
                 strata::core::BlobPart parts[4];
                 const int np = srcp->blob_parts(s.layer, s.in, parts);
                 if (np > 0) {
@@ -10286,6 +10492,7 @@ int main(int argc, char **argv) try {
         for (AHome &h : ahomes) h.used = false;
             for (const ASwap& w : aswaps) {
                 AHome& h = ahomes[(size_t) w.home];
+                strata::nib4::guard(w.layer, "the adaptive tier (copy in)");   // STRATA_EXP_NIB4: no GGUF bytes into a 4-bit slot
                 const size_t nb = (size_t) strata::kernels::cpu::expert_layout().blob_bytes(w.layer);
                 const uint8_t* b = src.pinned(w.layer, w.in) ? src.resident_blob(w.layer, w.in) : nullptr;
                 if (b == nullptr) {   // pageable, or not in the RAM copy: through a bounce buffer (an async copy)
@@ -10818,6 +11025,7 @@ int main(int argc, char **argv) try {
                     if (pick < 0) continue;
 #if defined(STRATA_HAVE_Q4S)
                     const int64_t pex = pick % g.n_expert;
+                    strata::nib4::guard(layer, "a VRAM refill");   // STRATA_EXP_NIB4: no GGUF bytes into a 4-bit slot
                     strata::core::BlobPart parts[4];
                     const int np = srcp->blob_parts(layer, pex, parts);
                     if (np > 0) {
@@ -12883,6 +13091,7 @@ int main(int argc, char **argv) try {
                     }
 #if defined(STRATA_HAVE_Q4S)
                     const int64_t rl = i / g.n_expert, re = i % g.n_expert;
+                    strata::nib4::guard(rl, "a slot refill");   // STRATA_EXP_NIB4: no GGUF bytes into a 4-bit slot
                     strata::core::BlobPart parts[4];
                     const int np = srcp->blob_parts(rl, re, parts);
                     if (np > 0) {
@@ -13192,6 +13401,15 @@ int main(int argc, char **argv) try {
             if (o.prompt_cache > 0 && o.turn_token >= 0 && o.prompt_cache_root > 0 && (read_from == 0 || resumed_from0))
                 for (int64_t i = 1; i < last_turn; ++i)
                     if (ids[(size_t) i] == o.turn_token) {
+                        // Arc 140T patch (STRATA_EXP_ROOT_SYSTEM=1, off by default): a template that opens with its own
+                        // short system turn (Qwen4: "Reasoning effort is set to ...") puts the client's system prompt in a
+                        // SECOND system turn.  Leading turns of the first turn's role are skipped, so the root lands after
+                        // the whole system part instead of at token 13 (which is under --prompt-cache-root: no root at all).
+                        static const bool root_skip_sys = [] {
+                            const char* e = std::getenv("STRATA_EXP_ROOT_SYSTEM");
+                            return e && e[0] == '1';
+                        }();
+                        if (root_skip_sys && i + 1 < last_turn && ids[(size_t) i + 1] == ids[1]) continue;
                         if (i >= o.prompt_cache_root) root_at = i;
                         break;
                     }
@@ -14983,6 +15201,7 @@ int main(int argc, char **argv) try {
             for (const auto& [i, slot] : lent) {   // D-4: queued, one wait (STRATA_REFILL_BLOCKING=1: each)
 #if defined(STRATA_HAVE_Q4S)
                 const int64_t rl = i / g.n_expert, re = i % g.n_expert;
+                strata::nib4::guard(rl, "refilling a lent slot");   // STRATA_EXP_NIB4: no GGUF bytes into a 4-bit slot
                 strata::core::BlobPart parts[4];
                 const int np = srcp->blob_parts(rl, re, parts);
                 if (np > 0) {
@@ -15565,6 +15784,7 @@ int main(int argc, char **argv) try {
                 const int32_t slot = host_res[out];
 #if defined(STRATA_HAVE_Q4S)
                 const size_t blob_n = (size_t) strata::kernels::cpu::expert_layout().blob_bytes(s.layer, s.in);
+                strata::nib4::guard(s.layer, "the adaptive tier (swap)");   // STRATA_EXP_NIB4: no GGUF bytes into a 4-bit slot
                 strata::core::BlobPart parts[4];
                 const int np = srcp->blob_parts(s.layer, s.in, parts);
                 if (np > 0) {
@@ -15931,6 +16151,10 @@ int main(int argc, char **argv) try {
                         ver.ms_commit / rounds,
                         (double) (drive.d.multi_misses - misses0) / (double) (rounds * g.n_layers),
                         (double) (drive.d.multi_entries - entries0) / (double) (rounds * g.n_layers));
+        if (rounds > 0) {   // STRATA_EXP_EXPERT_REPLAY=1 (igpu-exp): the last layer's expert call alone
+            const std::string rep = ver.expert_replay_report();
+            if (!rep.empty()) std::printf("%-24s %s\n", "expert replay", rep.c_str());
+        }
         if (rounds > 0)
             std::printf("%-24s gate/up %.3f  quantize %.3f  down %.3f ms/round; %.1f GB/s over the rows phases; "
                         "CPU pool call %.3f ms/round\n", "pool multi", pool.ms_multi_gu / rounds,

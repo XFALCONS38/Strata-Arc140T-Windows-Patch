@@ -24,6 +24,13 @@
 #include "strata/workload_trace.hpp"
 #if defined(_WIN32)
 #include <intrin.h>
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>   // igpu-exp: STRATA_EXP_SLEEP_WAIT's high-resolution timer
 #endif
 
 #include "strata/core/native_head.hpp"
@@ -36,6 +43,7 @@
 #include "strata/core/ep_mem.hpp"
 #include "strata/kernels/ep_kernels.hpp"
 #include "strata/kernels/iq_kernels.hpp"
+#include "strata/kernels/nib4.hpp"
 #include "strata/kernels/expert_staging.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/hadamard.hpp"
@@ -255,6 +263,10 @@ const bool g_trace = env_on("STRATA_VERIFY_TRACE");
 // STRATA_VERIFY_STEPPED=1 (opt-in, Arc A-series): see Verifier::step_hook_.  STRATA_VERIFY_PIPE=0 serves without the
 // helper thread (serial segments) for A/B runs.
 const bool g_stepped = env_on("STRATA_VERIFY_STEPPED");
+// igpu-exp: STRATA_EXP_PLE_PRELAUNCH=1 - the all-resident window's PLE rows are gathered and flag 1 raised BEFORE the
+// graph launches (as STRATA_VERIFY_STEPPED does), and the single-window graph records no wait on the flag.  So no kernel
+// of the decode window spins on host memory; with STRATA_EXP_HOST_CACHED_DATA=1 none reads uncached memory at all.
+const bool g_exp_ple_pre = env_on("STRATA_EXP_PLE_PRELAUNCH");
 
 // STRATA_PIPE_HELPER_SIBLING=1 (opt-in, stepped mode): the host thread is pinned to one logical CPU and a std::thread
 // inherits that mask, so the pipelined serve's pool helper and the main thread's flag-A wait share one CPU and the
@@ -381,7 +393,11 @@ bool window_host_uncached() {
     return v;
 }
 
-bool mapped(size_t bytes, void **h, void **d) try {
+// igpu-exp: STRATA_EXP_HOST_CACHED_DATA=1 keeps only the polled flag words (polled_flag: seq, flag, flagA, flagB - the
+// plan-error and wait-record words are written by kernels and read by the host after the sync) in uncached host memory; the
+// window's data buffers - written by the host before the graph launch or read by it after the sync - go to ordinary
+// cached host USM.  (STRATA_HOST_UNCACHED=0, every buffer cached, lets a GPU spin on the PLE flag read a stale line.)
+bool mapped(size_t bytes, void **h, void **d, bool polled_flag = false) try {
     /*
     DPCT1048: The original value cudaHostAllocMapped is not meaningful in the
     migrated code and was removed or replaced with 0. You may need to check the
@@ -389,7 +405,8 @@ bool mapped(size_t bytes, void **h, void **d) try {
     */
     // polled by the window's kernels: uncached host memory (sycl_queue.hpp); a buffer only read or written between
     // kernels (the stepped window's payload) is ordinary host USM
-    if (DPCT_CHECK_ERROR(*h = window_host_uncached() ? strata::host_malloc_polled(bytes, dpct::get_in_order_queue())
+    static const bool cached_data = env_on("STRATA_EXP_HOST_CACHED_DATA");
+    if (DPCT_CHECK_ERROR(*h = (window_host_uncached() && (polled_flag || !cached_data)) ? strata::host_malloc_polled(bytes, dpct::get_in_order_queue())
                                      : sycl::malloc_host(bytes, dpct::get_in_order_queue())) !=
         0 || *h == nullptr) return false;
     std::memset(*h, 0, bytes);
@@ -1054,10 +1071,10 @@ bool Verifier::init(const WeightTable &wt, const ModelGeometry &g,
               mapped(T * N * 4, (void**) &h_x_, (void**) &m_x_) &&
               mapped(T * K * 4, (void**) &h_ids_, (void**) &m_ids_) &&
               mapped(T * K * 4, (void**) &h_w_, (void**) &m_w_) &&
-              mapped(64, (void**) &h_seq_, (void**) &m_seq_) &&
-              mapped(64, (void**) &h_flag_, (void**) &m_flag_) &&
-              mapped(64, (void**) &h_flagA_, (void**) &m_flagA_) &&
-              mapped(64, (void**) &h_flagB_, (void**) &m_flagB_) &&
+              mapped(64, (void**) &h_seq_, (void**) &m_seq_, true) &&
+              mapped(64, (void**) &h_flag_, (void**) &m_flag_, true) &&
+              mapped(64, (void**) &h_flagA_, (void**) &m_flagA_, true) &&
+              mapped(64, (void**) &h_flagB_, (void**) &m_flagB_, true) &&
               mapped(64, (void**) &h_plan_err_, (void**) &m_plan_err_) &&
               mapped(64, (void**) &h_wrec_, (void**) &m_wrec_) &&
               mapped(T * K * N * 4, (void**) &h_ymiss_, (void**) &m_ymiss_);
@@ -1413,6 +1430,17 @@ const float* Verifier::final_R(int t) const { return R_ + (size_t) t * (size_t) 
 // so the CPU computes A's experts of layer l while the GPU runs B's mixer and router of layer l, and B's experts
 // while the GPU combines A and runs A's layer l+1.  B's mixer only needs A's mixer of the same layer (K/V, GDN
 // state), never A's experts, so nothing waits that did not wait before.  Every token's arithmetic is unchanged.
+// STRATA_EXP_LAYER_PROFILE=1 (igpu-exp, a measurement): per-layer sums of the expert stage (stamps 19 -> 20), of the
+// whole layer (0 -> 24) and of the expert groups the device plan made, over the profiled windows; printed by
+// expert_replay_report
+static double g_exp_layer_ns[512], g_tot_layer_ns[512], g_exp_layer_groups[512];
+static long long g_exp_layer_windows = 0;
+static int32_t* g_exp_groups_dev = nullptr;   // [layer]: the window's group count, written by a node after the call
+static bool exp_layer_profile_on() {
+    static const bool v = [] { const char* e = std::getenv("STRATA_EXP_LAYER_PROFILE"); return e && e[0] == '1'; }();
+    return v;
+}
+
 bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
     strata::kernels::B60MainActorScope b60_actor_scope;
     using namespace strata::kernels;
@@ -1549,7 +1577,7 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
         if (l == 1 && ple_on) {
             if (grp == 0) {
                 // #6357: a device-planned window must also wait for this window's PLE rows
-                if ((ar_on() || device_plan_) && !(batch_rec_ && b70_indirect_batch_)) wait_flag_ge(m_flag_, 1, cs, m_wrec_, kWaitFirst);
+                if ((ar_on() || device_plan_) && !(batch_rec_ && b70_indirect_batch_) && !(g_exp_ple_pre && !batch_rec_)) wait_flag_ge(m_flag_, 1, cs, m_wrec_, kWaitFirst);
                 copy_from_mapped(ple_, m_ple_, (int64_t) T * N, cs);
             }
             if (batch_rec_ && b70_indirect_batch_ && ple_native_bf16_enabled() && ple_native_postops_enabled() &&
@@ -2400,6 +2428,7 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                              (long long) ep_cfg_.blob1, pl1, (long long) capx, ep_q_, ep_plan_err1_);
             const int64_t ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
             const auto& f = strata::kernels::cpu::expert_layout().fmt[(size_t) l];
+            strata::nib4::guard(l, "expert parallel (the peer's slots)");   // STRATA_EXP_NIB4
             NativeExpertLayout L = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
             if (f.had_d) { L.had_block = f.had_block; L.d_signs = ep_had_sh1_; }
             native_expert_grouped(L, (const unsigned long long*) (pl1 + ptr_off), pl1 + 4, pl1, pl1 + 4 + capx + 1,
@@ -2463,6 +2492,9 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
 #endif
                 NativeExpertLayout L = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
                 if (f.had_d) { L.had_block = f.had_block; L.d_signs = had_sh_; }   // APR: h is rotated in there
+                // STRATA_EXP_NIB4: the VRAM groups of a converted layer point at 4-bit slots; the PCIe share (p_ptr2)
+                // reads GGUF blobs from host memory and keeps the GGUF layout
+                if (strata::nib4::layer(l).on() && gp == p_ptr) L = strata::nib4::kernel_layout(l, f);
                 if(b60_single_actor_requested()&&b60_layout_requested()){
                     if(!lean||gy!=0)throw std::logic_error("B60 single staging needs the complete device plan");
                     b60_stage_single_experts(const_cast<unsigned long long*>(gp),gn,int(cap),f.gu_type,size_t(f.up_off),size_t(f.down_off),size_t(f.bytes),cs);
@@ -2479,8 +2511,24 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                         stage,(size_t)per * lay.max_blob,batch_env ? std::atoi(batch_env) : 8,
                         copy_env ? std::atoi(copy_env) : 0);
                 } else {
-                    native_expert_grouped(L, gp, gs, gn, p_dst, p_tok, cap, cap,
-                                          nat_xq_ + (size_t) tb * (N / 32) * 36, hit_scratch_, dst_buf, cs, gy);
+                    // STRATA_EXP_EXPERT_REPEAT=N (igpu-exp, a measurement): launch the expert step N times (0 skips it,
+                    // which changes the text). It overwrites its rows, so N >= 1 leaves the output unchanged and the
+                    // time per extra launch is this step's cost inside the real engine.
+                    static const int exp_rep = [] {
+                        const char* v = std::getenv("STRATA_EXP_EXPERT_REPEAT");
+                        return v && *v ? std::max(0, std::atoi(v)) : 1;
+                    }();
+                    // STRATA_EXP_EXPERT_LAYERS=a-b: the repeat applies to layers a..b only (default: every layer)
+                    static const std::pair<int64_t, int64_t> exp_rng = [] {
+                        const char* v = std::getenv("STRATA_EXP_EXPERT_LAYERS");
+                        long long a = 0, b = 1 << 30;
+                        if (v && *v) std::sscanf(v, "%lld-%lld", &a, &b);
+                        return std::make_pair((int64_t) a, (int64_t) b);
+                    }();
+                    const int reps = (l >= exp_rng.first && l <= exp_rng.second) ? exp_rep : 1;
+                    for (int rep = 0; rep < reps; ++rep)
+                        native_expert_grouped(L, gp, gs, gn, p_dst, p_tok, cap, cap,
+                                              nat_xq_ + (size_t) tb * (N / 32) * 36, hit_scratch_, dst_buf, cs, gy);
                 }
             } else {
                 moe_grouped_s2(gp, gs, gn, p_dst, p_tok, cap, cap, hit_xq_ + (size_t) tb * (N / 32) * 34,
@@ -2505,6 +2553,12 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                 qwen4_grouped_merge_down(shape, p_ptr, p_start, p_counts, p_dst, p_tok, n,
                     nat_xq_ + size_t(tb) * (N / 32) * 36, hit_scratch_, merged_down[grp], w_ + tb * K, bo_ + tb * N, cs);
             } else grouped(p_ptr, p_start, p_counts, 0, parts_out);
+            if (exp_layer_profile_on() && prof_on_ && grp == 0 && l < 512) {   // igpu-exp: the plan's group count
+                if (g_exp_groups_dev == nullptr) g_exp_groups_dev = sycl::malloc_device<int32_t>(512, *cs);
+                int32_t* gd = g_exp_groups_dev + l;
+                const int32_t* pc = p_counts;
+                cs->single_task<class exp_layer_groups_copy_ar>([=]() { *gd = pc[0]; });
+            }
             static const bool ep_self = [] { const char* v = std::getenv("STRATA_EP_SELF"); return v && v[0] == '1'; }();
             if (ep_on() && ep_verify_) {   // the check: this card computed every row; compare the peer's with them
                 ep_wait(ep_ret0_ + (size_t) ring * 16, ep_ctr0_, ep_spin_, ep_err0_, ring, cs);
@@ -2525,6 +2579,12 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
             stamp(l, 19, grp);
             grouped(p_ptr, p_start, p_counts, 0, hit_out);
             stamp(l, 20, grp);
+            if (exp_layer_profile_on() && prof_on_ && grp == 0 && l < 512) {   // igpu-exp: the plan's group count
+                if (g_exp_groups_dev == nullptr) g_exp_groups_dev = sycl::malloc_device<int32_t>(512, *cs);
+                int32_t* gd = g_exp_groups_dev + l;
+                const int32_t* pc = p_counts;
+                cs->single_task<class exp_layer_groups_copy>([=]() { *gd = pc[0]; });
+            }
             // stepped mode: the plan copy + VRAM groups end a segment, so they run while the CPU computes its rows
             if (step_hook2_ && !step_hook2_(l, grp)) { if (err.empty()) err = "verify: stepped split failed"; return false; }
             if (device_plan_) { if (!lean) wait_flag_ge_or(m_flagB_, ring, skip_ + grp, cs, m_wrec_, kWaitDevicePlan); }
@@ -2733,9 +2793,36 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
 // exception and drops the device, which made a pipelined-window failure on a layer split impossible to place:
 // the same text came from either card and from any of the four verifiers.  These helpers say which, and
 // diagnose Level Zero UR_RESULT_ERROR_DEVICE_LOST (#6445) cleanly instead of unwinding into std::terminate.
+// STRATA_EXP_SLEEP_WAIT=US (igpu-exp, a measurement): before a queue wait, sleep in US-microsecond steps until the
+// queue is idle instead of spinning in the runtime's wait.  On a laptop the CPU and the integrated GPU share one
+// power limit: a core spinning at full clock for the whole decode is power the GPU does not get.
+static void exp_sleep_until_idle(sycl::queue* cs) {
+    static const int us = [] { const char* v = std::getenv("STRATA_EXP_SLEEP_WAIT"); return v && *v ? std::atoi(v) : 0; }();
+    if (us <= 0) return;
+#if defined(_WIN32)
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+    static HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    while (!cs->ext_oneapi_empty()) {
+        if (timer != nullptr) {
+            LARGE_INTEGER due;
+            due.QuadPart = -(LONGLONG) us * 10;   // relative, 100 ns units
+            SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE);
+            WaitForSingleObject(timer, INFINITE);
+        } else {
+            std::this_thread::sleep_for(std::chrono::microseconds(us));
+        }
+    }
+#else
+    while (!cs->ext_oneapi_empty()) std::this_thread::sleep_for(std::chrono::microseconds(us));
+#endif
+}
+
 static dpct::err0 queue_wait_diag(sycl::queue *cs, int dev, const char *what, std::string *detail = nullptr) {
     if (cs == nullptr) return dpct::default_error;
     try {
+        exp_sleep_until_idle(cs);
         cs->wait();
         return dpct::success;
     } catch (std::exception const &e) {
@@ -2771,6 +2858,79 @@ static void record_verify_sycl_exception(const char *what, int dev, const sycl::
     std::fflush(stderr);
     err = std::string("verify: ") + what + ": " + msg;
     if (lost) err += std::string(" -- ") + strata::device_lost_hint();
+}
+
+std::string Verifier::expert_replay_report() {
+    std::string lp;
+    if (env_on("STRATA_EXP_LAYER_PROFILE") && g_exp_layer_windows > 0 && g_ != nullptr) {
+        char b[96];
+        std::snprintf(b, sizeof b, "per layer over %lld windows, ms experts/layer/groups:", g_exp_layer_windows);
+        lp = b;
+        for (int64_t l = 0; l < g_->n_layers && l < 512; ++l) {
+            std::snprintf(b, sizeof b, " %lld:%.3f/%.3f/%.1f", (long long) l, g_exp_layer_ns[l] / 1e6 / (double) g_exp_layer_windows,
+                          g_tot_layer_ns[l] / 1e6 / (double) g_exp_layer_windows, g_exp_layer_groups[l] / (double) g_exp_layer_windows);
+            lp += b;
+        }
+    }
+    if (!env_on("STRATA_EXP_EXPERT_REPLAY") || g_ == nullptr || plan_ == nullptr || ss_ == nullptr) return lp;
+    if (!lp.empty()) lp += "\n                         ";
+    const auto& lay = strata::kernels::cpu::expert_layout();
+    if (!lay.native) return "expert replay: not a native pack";
+    const ModelGeometry& g = *g_;
+    const int64_t K = ss_->k;
+    const char* tv = std::getenv("STRATA_EXP_EXPERT_REPLAY_T");
+    const int64_t n = tv && *tv ? std::max(1, std::atoi(tv)) : 1;
+    const int64_t cap = n * K, capx = (int64_t) max_t_ * K;
+    const int64_t l = (le_ < 0 ? g.n_layers : le_) - 1;
+    const int32_t* pl = plan_;   // token group 0's plan: the last window's last layer
+    const int32_t* p_counts = pl;
+    const int32_t* p_start = pl + 4;
+    const int32_t* p_dst = p_start + capx + 1;
+    const int32_t* p_tok = p_dst + capx;
+    const int64_t ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
+    const unsigned long long* p_ptr = (const unsigned long long*) (pl + ptr_off);
+    const auto& f = lay.fmt[(size_t) l];
+    strata::kernels::NativeExpertLayout L = strata::kernels::native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
+    if (f.had_d) { L.had_block = f.had_block; L.d_signs = had_sh_; }
+    if (strata::nib4::layer(l).on()) L = strata::nib4::kernel_layout(l, f);   // STRATA_EXP_NIB4: the plan points at 4-bit slots
+    dpct::queue_ptr q = cs_;
+    q->wait();
+    int32_t groups = 0;
+    q->memcpy(&groups, p_counts, 4).wait();
+    const size_t fb = (size_t) 512 << 20;
+    uint8_t* flush = sycl::malloc_device<uint8_t>(fb, *q);
+    auto call = [&] {
+        strata::kernels::native_expert_grouped(L, p_ptr, p_start, p_counts, p_dst, p_tok, cap, cap, nat_xq_, hit_scratch_, hit_out_, q, 0);
+    };
+    using clk = std::chrono::steady_clock;
+    auto us = [](clk::time_point a) { return std::chrono::duration<double, std::micro>(clk::now() - a).count(); };
+    auto med = [](std::vector<double> v) { std::sort(v.begin(), v.end()); return v.empty() ? 0.0 : v[v.size() / 2]; };
+    std::vector<double> cold, empty, warm;
+    for (int i = 0; i < 12; ++i) {   // cold: 512 MiB written first, so neither cache holds the experts
+        if (flush) q->memset(flush, i, fb).wait();
+        const auto t0 = clk::now();
+        call();
+        q->wait();
+        cold.push_back(us(t0));
+        const auto t1 = clk::now();
+        q->single_task([=]() {});
+        q->wait();
+        empty.push_back(us(t1));
+    }
+    for (int r = 0; r < 9; ++r) {   // warm: 20 calls back to back
+        const auto t0 = clk::now();
+        for (int i = 0; i < 20; ++i) call();
+        q->wait();
+        if (r >= 2) warm.push_back(us(t0) / 20.0);
+    }
+    if (flush) sycl::free(flush, *q);
+    const double mb = (double) groups * (double) L.bytes / 1e6;
+    char buf[400];
+    std::snprintf(buf, sizeof buf,
+                  "expert replay (layer %lld, %d groups, cap %lld, %.2f MB): cold %.1f us (an empty kernel's submit+wait "
+                  "%.1f us), warm %.1f us per call back to back = %.1f GB/s",
+                  (long long) l, groups, (long long) cap, mb, med(cold), med(empty), med(warm), mb * 1e3 / std::max(1e-9, med(warm)));
+    return lp + buf;
 }
 
 std::string Verifier::profile_report() {
@@ -3332,6 +3492,7 @@ void Verifier::accumulate_profile(const unsigned long long* stamps) {
             prev = x;
         }
         if (l + 1 < le_) prof_sum_[kind][25] += gap(at(l + 1, 0), at(l, 24));
+        if (l < 512) { g_exp_layer_ns[l] += gap(at(l, 20), at(l, 19)); g_tot_layer_ns[l] += gap(at(l + 1 < le_ ? l + 1 : l, l + 1 < le_ ? 0 : 24), at(l, 0)); }
         const double dn = gap(at(l, 27), at(l, 0)), dd = gap(at(l, 28), at(l, 27)), du = gap(at(l, 1), at(l, 28));
         if (dn > 0 && dd > 0 && du > 0) {   // the split exists: show it split, not twice
             prof_sum_[kind][27] += dn;      // hc-read0: layer entry to down (includes any PLE work)
@@ -3342,6 +3503,12 @@ void Verifier::accumulate_profile(const unsigned long long* stamps) {
     }
     if (le_ == L) prof_sum_[0][26] += gap(at(L, 1), at(L, 0));
     ++prof_windows_;
+    ++g_exp_layer_windows;
+    if (g_exp_groups_dev != nullptr && L <= 512) {
+        int32_t h[512];
+        dpct::get_in_order_queue().memcpy(h, g_exp_groups_dev, (size_t) L * 4).wait();
+        for (int64_t l = 0; l < L; ++l) g_exp_layer_groups[l] += h[l];
+    }
 }
 
 bool Verifier::run(int T, const int32_t *tokens, int64_t pos0, PoolMultiFn pool,
@@ -3441,7 +3608,7 @@ bool Verifier::run(int T, const int32_t *tokens, int64_t pos0, PoolMultiFn pool,
     // queue boundaries between them (no mid-kernel host signalling); the all-resident graph gets its one flag (the PLE
     // rows are in place) before launch.
     const bool stepped_run = g_stepped && !ar_on() && !verify_eager_on() && !seg_[T].empty();
-    const bool stepped_ar = g_stepped && ar_on() && !(g_test_stall > 0 && windows + 1 == g_test_stall);
+    const bool stepped_ar = (g_stepped || g_exp_ple_pre) && ar_on() && !(g_test_stall > 0 && windows + 1 == g_test_stall);
     static const bool nh_pre = [] { const char* v = std::getenv("STRATA_VERIFY_NO_HOST"); return v && *v && std::strcmp(v, "0") != 0; }();
     if (stepped_ar || (nh_pre && device_plan_ && !stepped_run && !ar_on())) {
         if (do_ple) {
@@ -5671,6 +5838,17 @@ bool Verifier::pl_launch(int T, const int32_t *tokens, int64_t pos0,
         staged = pl_prev_[0] == ss.ple_prev[0] && pl_prev_[1] == ss.ple_prev[1];
     pl_prestaged_ = false;
     if (!staged) pl_stage(T, tokens, pos0, ss.ple_prev);
+    if (g_exp_ple_pre && all_resident_) {   // igpu-exp: the PLE rows and flag 1 before the launch (see g_exp_ple_pre)
+        if (fl_ple_) {
+            const Clock::time_point tp = Clock::now();
+            if (!ss.ple.table->gather_batch(pl_ple_rows_.data(), (size_t) T, h_ple_, err)) return false;
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            _mm_sfence();
+            ms_host += ms_since(tp);
+        }
+        *(volatile uint32_t*) h_flag_ = 1;
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+    }
     const int G = groups_[T] > 0 ? groups_[T] : 1;
     fl_T_ = T;
     fl_k_ = 0;
@@ -5741,7 +5919,7 @@ int Verifier::service(PoolMultiFn pool, void *user, std::string &err) try {
     };
     static const bool nh_svc = [] { const char* v = std::getenv("STRATA_VERIFY_NO_HOST"); return v && *v && std::strcmp(v, "0") != 0; }();
     if (ar_on() || (nh_svc && device_plan_)) {   // zero-doorbell (per-window ar_on) or NO_HOST device-plan: gather PLE and raise flag 1
-        if (!gather_ple()) return -1;
+        if (!(g_exp_ple_pre && ar_on()) && !gather_ple()) return -1;   // igpu-exp: already gathered before the launch
         *(volatile uint32_t*) h_flag_ = 1;
         fl_k_ = fl_total_;
         progress_tick();

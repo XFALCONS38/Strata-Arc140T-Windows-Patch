@@ -130,6 +130,7 @@ inline const std::string& intel_gpu_driver() {
 }
 }  // namespace strata
 
+#include "strata/intel_gpu_names.hpp"
 namespace strata {
 // Which Intel GPU generation a SYCL device is, from the device itself (so it also works on Windows / OpenCL, where
 // intel_gpu_driver() has no sysfs to read): the architecture enum when the runtime knows it, else the marketing name
@@ -148,6 +149,22 @@ inline bool intel_gpu_xe3(const sycl::device& d) {
     } catch (...) {
     }
     return false;
+}
+// Is this GPU the Xe-LPG+ built into an Arrow Lake-H processor (Arc 130T / 140T, Core Ultra 200H)?  Unlike the other
+// Xe-LPG parts it has XMX (DPAS) units, and they are Alchemist's: 8-lane sub-groups, joint_matrix 8x8x16.  So it runs the
+// Alchemist (SG8) kernels.  Meteor Lake and Arrow Lake-U / -S are Xe-LPG without XMX and are NOT matched: they keep the
+// plain kernels.  By the architecture id first, then the PCI id the driver may print in the name (0x7D51, 0x7DD1), then
+// the marketing name ("Intel(R) Arc(TM) 140T GPU (16GB)" on Windows).
+inline bool intel_gpu_arl_h_xmx(const sycl::device& d) {
+    if (!d.is_gpu()) return false;
+    try {
+        namespace exp = sycl::ext::oneapi::experimental;
+        if (d.get_info<exp::info::device::architecture>() == exp::architecture::intel_gpu_arl_h) return true;
+    } catch (...) {
+    }
+    std::string n;
+    try { n = d.get_info<sycl::info::device::name>(); } catch (...) { return false; }
+    return intel_gpu_arl_h_xmx_name(n);
 }
 // What STRATA_INTEL_GEN asks for (battlemage | alchemist | unknown), or -1 when it is unset: a way to measure a GPU on
 // another generation's kernels, and to take one back off them.
@@ -183,6 +200,9 @@ inline IntelGpuGen intel_gpu_gen(const sycl::device& d) {
     // #6448: an Xe3 GPU runs the Battlemage kernels and gets their defaults.  STRATA_INTEL_GEN=unknown takes it back
     // off them.
     if (intel_gpu_xe3(d)) return IntelGpuGen::Battlemage;
+    // Arrow Lake-H (Arc 130T / 140T): Alchemist's XMX, so Alchemist's kernels.  STRATA_INTEL_GEN=unknown takes it back
+    // off them (the plain kernels), should a driver ever disagree.
+    if (intel_gpu_arl_h_xmx(d)) return IntelGpuGen::Alchemist;
     std::string n;
     try { n = d.get_info<sycl::info::device::name>(); } catch (...) { return IntelGpuGen::Unknown; }
     if (n.find("Intel") == std::string::npos) return IntelGpuGen::Unknown;
@@ -240,6 +260,19 @@ inline bool bm_default_on(const char* name, const sycl::device& d, bool bm_defau
     const char* v = std::getenv(name);
     if (v != nullptr && v[0] != '\0') return v[0] != '0';
     return bm_default && intel_gpu_gen(d) == IntelGpuGen::Battlemage;
+}
+// igpu-exp: STRATA_EXP_BM_PATHS=name[,name...] (off by default) opens single Battlemage-only kernel paths on another
+// GPU, without moving the whole device to the Battlemage kernels (STRATA_INTEL_GEN=battlemage does that):
+//   gurow   - the IQ3_XXS / IQ2_S gate/up two-row reuse (SIMD16, no XMX)
+//   grreuse - the fused GR normalized-activation / low-rank SiLU reuse
+//   grf32   - the fused GR f32 register path
+// The paths compute the same values as on Battlemage; whether they are exact here is measured, not assumed.
+inline bool exp_bm_path(const char* name) {
+    static const std::string list = [] {
+        const char* e = std::getenv("STRATA_EXP_BM_PATHS");
+        return std::string(",") + (e ? e : "") + ",";
+    }();
+    return list.size() > 2 && list.find(std::string(",") + name + ",") != std::string::npos;
 }
 }  // namespace strata
 

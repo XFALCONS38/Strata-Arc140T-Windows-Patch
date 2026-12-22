@@ -23,6 +23,7 @@
 #endif
 
 #include "strata/core/native_head.hpp"
+#include "strata/kprof.hpp"
 #include "strata/workload_trace.hpp"
 #include "strata/core/peer_experts.hpp"
 #include "strata/platform/memory.hpp"
@@ -129,7 +130,11 @@ bool mapped(size_t bytes, void **h, void **d) try {
     migrated code and was removed or replaced with 0. You may need to check the
     migrated code.
     */
-    if (DPCT_CHECK_ERROR(*h = strata::host_malloc_polled(
+    // igpu-exp: STRATA_EXP_MTP_CACHED=1 - ordinary cached host USM.  On this iGPU a kernel touching uncached host memory
+    // slows every later kernel (uc_probe.hpp); the host's draft poll still ends at the latest when the queue drains.
+    static const bool exp_cached = [] { const char* v = std::getenv("STRATA_EXP_MTP_CACHED"); return v && v[0] == '1'; }();
+    if (DPCT_CHECK_ERROR(*h = exp_cached ? sycl::malloc_host(bytes, dpct::get_in_order_queue())
+                                         : strata::host_malloc_polled(
                              bytes, dpct::get_in_order_queue())) !=
         0 || *h == nullptr) return false;   // the host polls what the draft steps write: uncached host memory (sycl_queue.hpp)
     std::memset(*h, 0, bytes);
@@ -1631,10 +1636,16 @@ catch (sycl::exception const &exc) {
 }
 }  // namespace
 
+// igpu-exp: STRATA_EXP_MTP_EAGER=1 (diagnostic, with STRATA_KPROF=1) - each draft round's kernels run directly on the
+// queue (the same record functions, in the same order) instead of as the captured graphs, so kprof times every kernel;
+// the round's events are charged to the phase "mtp-draft".
+static bool mtp_exp_eager() { static const bool on = [] { const char* v = std::getenv("STRATA_EXP_MTP_EAGER"); return v && v[0] == '1'; }(); return on; }
+static bool g_mtp_eager_now = false;
+
 bool MtpDrafter::capture_prefill(int T, std::string &err) try {
     if (prefill_exec_[T]) return true;
     using namespace strata::kernels;
-    if (DPCT_CHECK_ERROR(dpct::experimental::begin_recording(cs_)) != 0) {
+    if (!g_mtp_eager_now && DPCT_CHECK_ERROR(dpct::experimental::begin_recording(cs_)) != 0) {
         err = "mtp: begin capture"; return false;
     }
     copy_i32_from_mapped(tok_, m_tok_, T, cs_);
@@ -1651,7 +1662,7 @@ catch (sycl::exception const &exc) {
 
 bool MtpDrafter::capture_prefill_dev(int T, std::string &err) try {
     if (prefill_dev_exec_[T]) return true;
-    if (DPCT_CHECK_ERROR(dpct::experimental::begin_recording(cs_)) != 0) {
+    if (!g_mtp_eager_now && DPCT_CHECK_ERROR(dpct::experimental::begin_recording(cs_)) != 0) {
         err = "mtp: begin capture"; return false;
     }
     const bool ok = record_forward(T, -1, cs_, err);   // K/V only, rows [0, T); tok_/step_/pos_ filled before launch
@@ -1665,10 +1676,10 @@ catch (sycl::exception const &exc) {
 
 bool MtpDrafter::capture_round(int T, bool coupled, std::string &err) try {
     dpct::experimental::command_graph_exec_ptr& exec = coupled ? round_exec_c_[T] : round_exec_[T];
-    if (exec) return true;
+    if (exec && !g_mtp_eager_now) return true;
     using namespace strata::kernels;
     const int64_t HCN = g_->hc * g_->n_embd;
-    if (DPCT_CHECK_ERROR(dpct::experimental::begin_recording(cs_)) != 0) {
+    if (!g_mtp_eager_now && DPCT_CHECK_ERROR(dpct::experimental::begin_recording(cs_)) != 0) {
         err = "mtp: begin capture"; return false;
     }
     bool ok = true;
@@ -1706,6 +1717,7 @@ bool MtpDrafter::capture_round(int T, bool coupled, std::string &err) try {
     }
     if (ok) mtp_select(R_, HCN, out_ids_, row_ + 1, Rin_, tok_, m_out_, 0, cs_, probs_, m_prob_);
     if (ok && force_on_ && !coupled) force_token(tok_, m_force_, 0, cs_);   // chain_launch: step 1's input
+    if (g_mtp_eager_now) return ok;
     return finish_capture(cs_, ok, exec, coupled ? "round (coupled)" : "round", err);
 }
 catch (sycl::exception const &exc) {
@@ -1718,11 +1730,11 @@ catch (sycl::exception const &exc) {
 // residual and token (left in Rin_[0] / tok_[0] by mtp_select); draft j and its probability to the mapped outputs.
 bool MtpDrafter::capture_step(int j, bool coupled, std::string &err) try {
     dpct::experimental::command_graph_exec_ptr& exec = coupled ? step_exec_c_[j] : step_exec_[j];
-    if (exec) return true;
+    if (exec && !g_mtp_eager_now) return true;
     using namespace strata::kernels;
     const int64_t HCN = g_->hc * g_->n_embd;
     const int row = max_t_ + j - 1;
-    if (DPCT_CHECK_ERROR(dpct::experimental::begin_recording(cs_)) != 0) {
+    if (!g_mtp_eager_now && DPCT_CHECK_ERROR(dpct::experimental::begin_recording(cs_)) != 0) {
         err = "mtp: begin capture"; return false;
     }
 #if defined(STRATA_USE_HIP)
@@ -1739,6 +1751,7 @@ bool MtpDrafter::capture_step(int j, bool coupled, std::string &err) try {
     coupled_rec_ = false;
     if (ok) mtp_select(R_, HCN, out_ids_, row_ + 1, Rin_, tok_, m_out_, j, cs_, probs_, m_prob_);
     if (ok && force_on_ && !coupled) force_token(tok_, m_force_, j, cs_);   // chain_launch: step j+1's input
+    if (g_mtp_eager_now) return ok;
     return finish_capture(cs_, ok, exec, coupled ? "step (coupled)" : "step", err);
 }
 catch (sycl::exception const &exc) {
@@ -2018,7 +2031,20 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     };
 
     int n = 0;
-    if (min_p <= 0.0f && max_steps > 0) {
+    if (min_p <= 0.0f && max_steps > 0 && mtp_exp_eager()) {   // igpu-exp diagnostic: the same kernels, run directly
+        g_mtp_eager_now = true;
+        bool okr = capture_round(T, cp, err);
+        for (int j = 1; okr && j < max_steps; ++j) okr = capture_step(j, cp, err);
+        g_mtp_eager_now = false;
+        if (!okr) return false;
+        try { cs_->wait(); } catch (sycl::exception const&) { err = "mtp draft (eager)"; return false; }
+        strata::kprof::window_end("mtp-draft");
+        for (int j = 0; j < max_steps; ++j) {
+            drafts[j] = ((volatile int32_t*) h_out_)[j];
+            if (probs) probs[j] = ((volatile float*) h_prob_)[j];
+        }
+        n = max_steps;
+    } else if (min_p <= 0.0f && max_steps > 0) {
         if (DPCT_CHECK_ERROR((cs_)->ext_oneapi_graph(
                 *(cp ? round_exec_c_[T] : round_exec_[T]))) != 0) {
             /*
