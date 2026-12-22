@@ -50,7 +50,7 @@ what is written is thinking, so these speeds are the engine's writing speed over
 ## 4. Strata's own benchmark
 
 `tools/strata_bench.py` suite 1 against the 0.1.78 results: see `README.md` in this folder (prompt reading 4K 193.6 ->
-248.4 tok/s, 16K 196.7 -> 257.9 tok/s; chat writing 19.3 -> 20.0 tok/s).
+254.9 tok/s, 16K 196.7 -> 259.8 tok/s; chat writing 19.3 -> 20.1 tok/s; agent writing 19.7 -> 21.0 tok/s).
 
 ## Prompt chunk size
 

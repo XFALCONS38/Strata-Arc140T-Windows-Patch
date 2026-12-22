@@ -29,47 +29,46 @@ Run by `python tools/strata_bench.py` against the HTTP API of a Strata server (a
 
 | Configuration | Actual prompt tokens | Reused tokens | Generated tokens | Runs | Prompt tok/s median and range | Decode tok/s median and range | TTFT seconds median and range |
 | --- | ---: | ---: | ---: | ---: | --- | --- | --- |
-| short chat | 57 (54-62) | 0 | 100 (100-100) | 9 | not measured | 20.0 (18.5-24.4) | 1.51 (1.40-1.65) |
-| 4K prompt, fresh | 4020 (4020-4020) | 0 (0-0) | 24 cap | 3 | 248.4 (243.2-249.5) | not measured | 16.27 (16.19-16.62) |
-| 16K prompt, fresh | 16058 (16058-16058) | 0 (0-0) | 24 cap | 3 | 257.9 (256.6-259.8) | not measured | 62.35 (61.91-62.70) |
-| agent session, follow-up turns | 15175 (15157-15192) at the last turn | see below | up to 64 | 3 | see below | 20.7 (17.2-23.3) | 14.06 (7.44-21.72) |
+| short chat | 57 (54-62) | 0 | 100 (100-100) | 9 | not measured | 20.1 (19.1-23.9) | 1.45 (1.35-1.75) |
+| 4K prompt, fresh | 4020 (4020-4020) | 0 (0-0) | 24 cap | 3 | 254.9 (254.5-258.6) | not measured | 15.85 (15.64-15.87) |
+| 16K prompt, fresh | 16058 (16058-16058) | 0 (0-0) | 24 cap | 3 | 259.8 (259.4-262.1) | not measured | 61.92 (61.37-62.02) |
+| agent session, follow-up turns | 15162 (15148-15184) at the last turn | see below | up to 64 | 3 | see below | 21.0 (18.3-24.6) | 14.14 (7.67-22.16) |
 
 Ranges are the lowest and highest of the runs; `Runs` counts requests that returned a token.
 
 ### Agent session (conversation cache)
 
-Cache hit over the follow-up turns: 70.9 % (70.8-70.9); earlier-turn tokens read again per session: 2 (1-70) (earlier turns that the cache did not hold; the 14381 (14381-14382) new tokens of the files are read once); first turn (nothing cached) first token: 4.20 s (4.18-4.29). Corpus: `repo_docs` (0cd95d851493) [README.md, docs/HOW_IT_WORKS.md, docs/DETAILS.md, docs/INSTALL.md, docs/MODELS.md].
+Cache hit over the follow-up turns: 70.9 % (70.9-70.9); earlier-turn tokens read again per session: 0 (0-2) (earlier turns that the cache did not hold; the 14381 (14381-14381) new tokens of the files are read once); first turn (nothing cached) first token: 4.32 s (4.16-4.34). Corpus: `repo_docs` (0cd95d851493) [README.md, docs/HOW_IT_WORKS.md, docs/DETAILS.md, docs/INSTALL.md, docs/MODELS.md].
 
 | Turn (run 1) | Prompt tokens | Reused | Read | Prompt tok/s | First token (s) | Decode tok/s |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 0 | 546 | 0 | 546 | 133.4 | 4.184 | 19.6 |
-| 1 | 5247 | 558 | 4689 | 223.7 | 21.068 | 23.0 |
-| 2 | 6781 | 5311 | 1470 | 199.6 | 7.443 | 21.3 |
-| 3 | 10069 | 6839 | 3230 | 208.8 | 15.552 | 19.9 |
-| 4 | 12190 | 10123 | 2067 | 210.2 | 9.916 | 21.4 |
-| 5 | 15175 | 12249 | 2926 | 212.9 | 13.841 | 23.3 |
+| 0 | 546 | 0 | 546 | 128.5 | 4.322 | 16.6 |
+| 1 | 5247 | 558 | 4689 | 212.6 | 22.164 | 22.2 |
+| 2 | 6781 | 5311 | 1470 | 190.7 | 7.804 | 18.4 |
+| 3 | 10065 | 6835 | 3230 | 211.5 | 15.37 | 20.3 |
+| 4 | 12180 | 10113 | 2067 | 209.9 | 9.947 | 20.8 |
+| 5 | 15148 | 12223 | 2925 | 212.2 | 13.881 | 22.2 |
 
 Per-request data: `results.json`. Engine log lines from the start: `engine-log-excerpt.txt` (when this run started the server).
 
 ## Correctness and limitations
 
-Not measured: this is a speed suite. The conversation uses the model's own replies, so token counts differ a little between runs. Machine details come from the server, `nvidia-smi`/`rocm-smi` and the OS; background load is not recorded. Total time of the suite: 583 s.
+Not measured: this is a speed suite. The conversation uses the model's own replies, so token counts differ a little between runs. Machine details come from the server, `nvidia-smi`/`rocm-smi` and the OS; background load is not recorded. Total time of the suite: 579 s.
 
 ## Release arc140t-engine-0.1.78-r2 against the previous release
 
-Run on the r2 release package (`strata-engine-arc140t-windows-x86_64-sycl.zip`, SHA-256 `45c6d7eb...db5a3`) with the launcher defaults it ships (`launcher\settings.ini`: hc_q8 on, gu_lanes 16, cache_vmm on, NIB4 on, context 65536, int8 KV, vram_reserve_mib 0). Same tool and suite as the 0.1.78 results in `../arc-140t-qwen4-35b-a3b-ud-iq3-xxs-install-md-setup/`, with `--compare` on that folder.
+Run on the r2 release package (`strata-engine-arc140t-windows-x86_64-sycl.zip`, SHA-256 `45c6d7eb...db5a3`) with the launcher defaults it ships (`launcher\settings.ini`: hc_q8 on, gu_lanes 16, cache_vmm on, NIB4 on, context 65536, int8 KV, prefill_chunk 4096, vram_reserve_mib 768; this start read prompts in 4096-token chunks), with as few other apps open as possible. Same tool and suite as the 0.1.78 results in `../arc-140t-qwen4-35b-a3b-ud-iq3-xxs-install-md-setup/`.
 
 | | 0.1.78 | r2 | change |
 | --- | ---: | ---: | ---: |
-| chat decode tok/s | 19.30 | 20.00 | +3.6% |
-| chat first token (s) | 1.42 | 1.51 | +6.4% |
-| 4K prompt tok/s | 193.60 | 248.40 | +28.3% |
-| 4K first token (s) | 20.86 | 16.27 | -22.0% |
-| 16K prompt tok/s | 196.70 | 257.90 | +31.1% |
-| 16K first token (s) | 81.74 | 62.35 | -23.7% |
-| agent cache hit % | 71.59 | 70.92 | -0.9% |
-| agent turn first token (s) | 19.73 | 14.06 | -28.8% |
-| agent decode tok/s | 19.70 | 20.70 | +5.1% |
+| chat decode tok/s | 19.30 | 20.10 | +4.1% |
+| chat first token (s) | 1.42 | 1.45 | +2.1% |
+| 4K prompt tok/s | 193.60 | 254.90 | +31.7% |
+| 4K first token (s) | 20.86 | 15.85 | -24.0% |
+| 16K prompt tok/s | 196.70 | 259.80 | +32.1% |
+| 16K first token (s) | 81.74 | 61.92 | -24.2% |
+| agent cache hit % | 71.59 | 70.90 | -1.0% |
+| agent turn first token (s) | 19.73 | 14.14 | -28.3% |
+| agent decode tok/s | 19.70 | 21.00 | +6.6% |
 
-Differences between the two runs: context 32768 (0.1.78 defaults) vs 65536 (r2 defaults); the agent corpus of the bench tool changed between the runs, so the agent rows are not directly comparable. In this run about 21 GB of RAM was free at start, so the 4-bit expert layout (NIB4) converted only 6 of its 56 parts; with more free RAM it converts more. Speed only: answers are not checked by this suite.
-
+Differences between the two runs: context 32768 (0.1.78 defaults) vs 65536 (r2 defaults); the agent corpus of the bench tool changed between the runs, so the agent rows are not directly comparable. Speed only: answers are not checked by this suite. An earlier r2 run the same day (warmer laptop, less free RAM, 1024-token chunks) gave 20.0 / 248.4 / 257.9 / 20.7 tok/s for chat / 4K / 16K / agent.
