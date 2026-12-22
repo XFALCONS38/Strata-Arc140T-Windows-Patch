@@ -10,11 +10,13 @@ keep conditions close to ideal (the browser chat itself stays open); the laptop 
 Each in a fresh chat at `http://127.0.0.1:8095/` after a one-line "hi" warm-up. Prompts: a 320-record shipment ledger
 with 5 questions (17,957 tokens), a logic puzzle, and a Python cache class checked with a 16-case unit test.
 
-| Task | Result | Tokens written | Writing speed | Time |
-| --- | --- | ---: | ---: | --- |
-| Ledger | 5/5 correct | 6,981 | 23.5 tok/s | prompt read in 78 s (230 tok/s), thinking 295 s |
-| Puzzle | correct (the unique solution) | 4,903 | 22.4 tok/s | thinking 166 s |
-| Code | 16 of 16 unit tests pass | 5,602 | 22.0 tok/s | thinking 218 s |
+| Task | 0.1.78 release | r2 | Writing speed, 0.1.78 -> r2 |
+| --- | --- | --- | ---: |
+| 320-record ledger, 5 questions (17,957-token prompt) | 3/5 correct, 11,191 tokens, prompt read in 110 s (163 tok/s) | 5/5 correct, 6,981 tokens, prompt read in 78 s (230 tok/s), thinking 295 s | 21.0 -> 23.5 tok/s (+12%) |
+| Logic puzzle | correct, 3,019 tokens | correct, 4,903 tokens, thinking 166 s | 20.7 -> 22.4 tok/s (+8%) |
+| Python cache class | 16 of 16 unit tests pass, 7,629 tokens | 16 of 16 unit tests pass, 5,602 tokens, thinking 218 s | 20.9 -> 22.0 tok/s (+5%) |
+
+The 0.1.78 column: the same three prompts on the 0.1.78 release package the same day, each in a fresh chat with thinking high, sent by a test script through the API, with 0.1.78's own launcher defaults (temperature 0.3, repetition penalty 1.05, context 32768, 512-token prompt chunks); speeds from the engine log. Single runs: which answers come out right and how many tokens the model thinks vary a lot between runs of the same prompt (in an earlier r2 round the same day the code task failed 6 of 16 tests), so compare the speeds; the writing speed stays at 21-23.5 tok/s on r2.
 
 How long the model thinks varies a lot between runs of the same prompt, and so does the total time. In an earlier round
 the same day (a start that read prompts in 1024-token chunks, see `vram_reserve_mib` in settings.ini): ledger 5/5 (6,669
