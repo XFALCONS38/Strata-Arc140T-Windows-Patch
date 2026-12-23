@@ -810,7 +810,19 @@ bool Dflash2Drafter::debug_ring(std::vector<float>& kv, std::vector<int64_t>& ta
     return false;
 }
 
+// Diagnosis switch STRATA_DF2_SKIP (bits, default 0 = normal): 1 = no draft-graph run (drafts are token 0, so every one is rejected),
+// 2 = run the draft's kernels eagerly instead of replaying the captured graph, 4 = no context-update kernels.  The answers are unchanged.
+static int df2_skip() {
+    static const int v = [] { const char* e = std::getenv("STRATA_DF2_SKIP"); return e ? std::atoi(e) : 0; }();
+    return v;
+}
+
 bool Dflash2Drafter::context(const float* taps, int64_t n, int64_t pos0, std::string& err) try {
+    if (df2_skip() & 4) {
+        have_ctx_ = std::max<int64_t>(have_ctx_, pos0 + n);
+        ring_hi_ = std::max<int64_t>(ring_hi_, pos0 + n);
+        return true;
+    }
     const OnDevice on_device(device_);
     const int tap_n = (int) taps_.size() * N_;
     // The target provides the last window's taps together. Upload their
@@ -883,9 +895,21 @@ bool Dflash2Drafter::draft(const float* taps, int n_new, int64_t pos0, int32_t a
         graph_taps_ = taps;
     }
     const int64_t s = pos0 + n_new;
+    if (df2_skip() & 1) {   // diagnosis: no drafter kernels at all; token-0 drafts the verify rejects
+        for (int i = 0; i < kDrafts; ++i) { drafts[i] = 0; if (probs) probs[i] = 0.0f; }
+        have_ctx_ = std::max<int64_t>(have_ctx_, s);
+        ring_hi_ = std::max<int64_t>(ring_hi_, pos0 + n_new);
+        ++rounds;
+        return true;
+    }
     stage(n_new, pos0, kRows, s, anchor);
     log_stage(pos0, n_new);
-    cs_->ext_oneapi_graph(*exec_[n_new]);
+    if (df2_skip() & 2) {   // diagnosis: the same kernels, launched eagerly (no graph replay)
+        if (!record_context(taps, n_new, err)) return false;
+        if (!record_block(err)) return false;
+    } else {
+        cs_->ext_oneapi_graph(*exec_[n_new]);
+    }
     cs_->memcpy(h_out_, d_out_, 64 * 4);
     log_fetch(n_new);
     cs_->wait();

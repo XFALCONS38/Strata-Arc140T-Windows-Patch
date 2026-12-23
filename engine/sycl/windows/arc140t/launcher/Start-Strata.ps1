@@ -113,6 +113,19 @@ if (On 'mtp' 'on') {
 } else {
     foreach ($k in 'qwen4_mtp', 'qwen4_mtp_mode', 'qwen4_mtp_spec') { $j.PSObject.Properties.Remove($k) }
 }
+# ---- DFlash2 drafter: replaces the MTP draft layer (writes faster; the answers are the same) ----
+# dflash2 = on uses dflash2_pack (empty = dflash2\qwen4-35b-a3b-dflash2.q4_0.pack next to the run config). Make the pack once with
+# Make-DFlash2-Pack.bat. dflash2 = off keeps MTP. draft_cap = N sets the window (empty = the server's default, up to 8 tokens).
+if (On 'dflash2' 'off') {
+    $dfp = Get-Opt 'dflash2_pack' (Join-Path (Split-Path $Tpl) "dflash2\qwen4-35b-a3b-dflash2.q4_0.pack")
+    if (-not (Test-Path $dfp)) { Fail "dflash2 = on, but the drafter pack is missing: $dfp`nRun Make-DFlash2-Pack.bat once (it downloads the drafter and packs it), or set dflash2 = off in settings.ini to use MTP." }
+    foreach ($k in 'qwen4_mtp', 'qwen4_mtp_mode', 'qwen4_mtp_spec') { $j.PSObject.Properties.Remove($k) }
+    $j | Add-Member -NotePropertyName drafting -NotePropertyValue 'dflash2' -Force
+    $j | Add-Member -NotePropertyName dflash2 -NotePropertyValue ([pscustomobject]@{ pack = $dfp; family = 'qwen4'; tap = 'block-input' }) -Force
+    Write-Host "DFlash2 drafter: $dfp" -ForegroundColor Cyan
+    $dc = Get-Opt 'draft_cap' ''
+    if ($dc) { $j | Add-Member -NotePropertyName user_args -NotePropertyValue @('--spec', [string]$dc) -Force; Write-Host "DFlash2 window: --spec $dc" -ForegroundColor Cyan }
+}
 $j | Add-Member -NotePropertyName reasoning_effort -NotePropertyValue (Get-Opt 'thinking' 'none') -Force
 $tb = (Get-Opt 'thinking_budget' 'off').ToLower()
 if ($tb -eq 'off' -or $tb -eq '0') { $j.PSObject.Properties.Remove('reasoning_budget_tokens') }

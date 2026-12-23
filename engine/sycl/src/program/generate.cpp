@@ -162,6 +162,16 @@ namespace strata::prefill { bool set_ep_peer(Prefill& pf, int device, core::Expe
 #include <string>
 #include <set>
 #include <vector>
+// STRATA_DF2_SKIP_AT (bits): which of the serve loop's separate DFlash2 context updates to skip.
+// 1 = the prompt's batched chunks, 2 = the prompt's tail read through verify windows, 4 = the request's end, 8 = a deferred lookup round.
+// Arc 140T patch: the default is 7. On the Arc 140T the request-end update leaves every later prompt read ~1.5x slower (GPU kernels
+// stall on memory until the engine restarts), and the prompt updates cost ~5 s on 0.5-2K-token prompts; the drafter learns from its
+// own draft rounds instead, with the same acceptance (measured 83-90%). The answers never change: drafts are only kept when they equal
+// the main model's own tokens. STRATA_DF2_SKIP_AT=0 restores upstream's behaviour; any other value picks the bits.
+static bool df2_skip_at(int bit) {
+    static const int v = [] { const char* e = std::getenv("STRATA_DF2_SKIP_AT"); return (e && e[0]) ? std::atoi(e) : 7; }();
+    return (v & bit) != 0;
+}
 #ifdef _WIN32
 // windows.h (pulled in by the SYCL headers) defines these as macros; the engine uses them as names
 #ifdef small
@@ -9074,7 +9084,7 @@ int main(int argc, char **argv) try {
             sp.on_taps = [&](const float* taps, int64_t rows, int64_t pos0, std::string& e) -> bool {
                 static const bool skip = std::getenv("STRATA_DF2_NO_PROMPT_CTX") != nullptr;
                 static const bool timing = [] { const char* e = std::getenv("STRATA_DF2_TIMING"); return e != nullptr && e[0] == '1'; }();
-                if (skip) return true;
+                if (skip || df2_skip_at(1)) return true;
                 const Clock::time_point t = Clock::now();
                 const bool ok = df2.context(taps, rows, pos0, e);
                 if (timing) std::fprintf(stderr, "strata serve: DFlash2: prompt context update, %lld rows at %lld, %.1f ms\n", (long long) rows, (long long) pos0, std::chrono::duration<double, std::milli>(Clock::now() - t).count());
@@ -13049,7 +13059,7 @@ int main(int argc, char **argv) try {
                         return false;
                     if (!ver.commit(T, e) || (use_mtp && !mtp.prefill(ver.final_R_all(), nxt.data(), T, q, e))) return false;
                     if (use_df2) {
-                        if (!df2.context(ver.tap_dev(), T, q, e)) return false;
+                        if (!df2_skip_at(2) && !df2.context(ver.tap_dev(), T, q, e)) return false;
                         df2.note_rows(win.data(), T, q);
                     }
                     q += T;
@@ -14467,7 +14477,7 @@ int main(int argc, char **argv) try {
                     const strata::spec::DraftPolicy::Pick pkd = kd > 0 ? policy.choose(S_mtp, kd, md) : strata::spec::DraftPolicy::Pick{};
                     if (kd > 0 && pkd.lookup) {
                         dfr_lookup = true; dfr_T = pkd.t; dfr_match = md;
-                        if (!df2.context(ver.tap_dev(), dfr_n, dfr_pos, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                        if (!df2_skip_at(8) && !df2.context(ver.tap_dev(), dfr_n, dfr_pos, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
                     } else {
                         int32_t dd[strata::core::Dflash2Drafter::kDrafts];
                         float pp[strata::core::Dflash2Drafter::kDrafts];
@@ -14703,7 +14713,7 @@ int main(int argc, char **argv) try {
                 // leave a hole of a + 1 positions behind it, which a later turn that resumes after this one finds blank (and cannot rebuild). Update them now.
                 if (use_df2 && (eos || produced_n >= max_new)) {
                     const Clock::time_point tctx = Clock::now();
-                    if (!df2.context(ver.tap_dev(), a + 1, p, err)) { if (adapt_thr.joinable()) adapt_thr.join(); std::printf("ERR %s\n", err.c_str()); return 1; }
+                    if (!df2_skip_at(4) && !df2.context(ver.tap_dev(), a + 1, p, err)) { if (adapt_thr.joinable()) adapt_thr.join(); std::printf("ERR %s\n", err.c_str()); return 1; }
                     static const bool ctx_timing = [] { const char* e = std::getenv("STRATA_DF2_TIMING"); return e != nullptr && e[0] == '1'; }();
                     if (ctx_timing) std::fprintf(stderr, "strata serve: DFlash2: the request-end context update (%d rows) took %.1f ms\n", a + 1, std::chrono::duration<double, std::milli>(Clock::now() - tctx).count());
                 }
