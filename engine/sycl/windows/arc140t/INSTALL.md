@@ -6,7 +6,8 @@ other models are not supported by this patch. This is an unofficial patch on top
 
 > **Tested:** this guide was followed step by step on the test laptop (Intel driver 32.0.101.9150), in fresh folders from step 3
 > on. The model downloads in step 6 were checked by link (both resolve to the listed sizes) instead of being downloaded again;
-> the files already on the laptop match the listed SHA-256.
+> the files already on the laptop match the listed SHA-256. Step 9 (the DFlash2 drafter) was added with release r3: the pack it
+> makes is the one r3 was measured with, but the script itself has not yet been followed from a fresh install.
 
 ## What you need
 
@@ -15,9 +16,9 @@ other models are not supported by this patch. This is an unofficial patch on top
 | Laptop | Intel Core Ultra 200H with **Arc 140T** (or Arc 130T) graphics. In Task Manager > Performance, the GPU is called "Intel(R) Arc(TM) 140T GPU". |
 | Memory | **32 GB** of RAM. 16 GB is not enough: the model alone is about 17 GB. |
 | System | Windows 11, 64-bit. |
-| Disk | About **50 GB** free: 28.7 GB of downloads, 17.5 GB of prepared files, the rest for the tools. |
+| Disk | About **52 GB** free: 28.7 GB of model downloads, 17.5 GB of prepared files, about 1.2 GB for the drafter (step 9), the rest for the tools. |
 | Model | Only Qwen4-35B-A3B UD-IQ3_XXS, the two files in step 6. |
-| Internet | Only for the downloads in steps 2 to 7. Running the model needs none. |
+| Internet | Only for the downloads in steps 2 to 9. Running the model needs none. |
 
 ## 1. Graphics driver and the GPU memory setting
 
@@ -60,7 +61,9 @@ This puts Strata's Python packages into `C:\Strata\.venv`, which is where the la
 ## 5. The engine (ready-made)
 
 1. On this repository's GitHub page, open **Releases** and download `strata-engine-arc140t-windows-x86_64-sycl.zip`
-   (about 35 MB). The release page lists its SHA-256; check it with `Get-FileHash <file>`.
+   from the release marked **Latest** (about 33 MB). The release page lists its SHA-256; check it with `Get-FileHash <file>`.
+   Each release goes with the launcher and server of its own commit, named on its release page; the branch's newest commit
+   goes with the Latest release.
 2. Extract it into the engine folder:
 
    ```powershell
@@ -122,7 +125,22 @@ run_config = C:\Strata-work\strata-qwen4-35b-a3b-ud-iq3_xxs-igpu.json
 
 Everything else in `settings.ini` has working defaults and is explained in the file.
 
-## 9. Run
+## 9. The DFlash2 drafter (once)
+
+The launcher drafts with DFlash2 (`dflash2 = on` in `settings.ini`): a small separate model proposes up to 8 tokens and the
+main model checks them all at once. It makes long answers faster and never changes them. Get it once:
+
+Double-click `C:\Strata\engine\sycl\windows\arc140t\launcher\Make-DFlash2-Pack.bat`.
+
+It downloads the drafter [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)
+(Apache-2.0, a fixed revision, about 0.8 GB, checked by SHA-256), packs it in a few minutes, and writes
+`dflash2\qwen4-35b-a3b-dflash2.q4_0.pack` (about 0.4 GB) next to the run config from step 8, where the launcher looks for it.
+Afterwards you can delete the `dflash2\src` folder it downloaded into.
+
+To skip this step and draft with the MTP layer from step 7 instead, set `dflash2 = off` and `vram_reserve_mib = 768` in
+`settings.ini`.
+
+## 10. Run
 
 Double-click `C:\Strata\engine\sycl\windows\arc140t\launcher\Start-Strata.bat`.
 
@@ -143,6 +161,7 @@ turning on `stock_pot`.
 | `port 8095 is already in use` | Another Strata server is running: close it, or set another `port` in `settings.ini`. |
 | `the engine is missing` / `Python is missing` | Steps 4 and 5: check the paths `C:\Strata\.venv\Scripts\python.exe` and `C:\Strata\engine\build-sycl-win\strata.exe`. |
 | `run_config ... must point to the run config` | Step 8. |
+| `dflash2 = on, but the drafter pack is missing` | Step 9, or set `dflash2 = off` (and `vram_reserve_mib = 768`) in `settings.ini`. |
 | Very slow first answers | The first start compiles the GPU code; later starts reuse it. |
 
 ## Remove it
@@ -170,5 +189,5 @@ Instead of step 5, if you want to build `strata.exe` yourself:
    ```
 
    The finished engine is in a version-named folder under `C:\Strata\out-engine` (for example
-   `0.1.78-windows-x86_64-sycl`). Copy everything in that folder to `C:\Strata\engine\build-sycl-win` and continue with step 6.
+   `0.1.89-windows-x86_64-sycl`). Copy everything in that folder to `C:\Strata\engine\build-sycl-win` and continue with step 6.
    Building takes a long time and a lot of memory; close other programs.

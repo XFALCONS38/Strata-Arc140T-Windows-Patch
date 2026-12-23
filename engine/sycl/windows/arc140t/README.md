@@ -131,6 +131,11 @@ upstream Strata, unchanged.
 
 ## Results
 
+**Releases.** The measurements of each engine release, against the releases before it:
+[r3 (engine 0.1.89, DFlash2)](bench/strata-bench/arc-140t-qwen4-35b-a3b-ud-iq3-xxs-r3-release-settings/RESULTS-r3.md),
+[r2 (engine 0.1.78, NIB4)](bench/strata-bench/arc-140t-qwen4-35b-a3b-ud-iq3-xxs-r2-release-settings/RESULTS-r2.md).
+The sections below are the development measurements of the first release (engine 0.1.78).
+
 ### Where the time goes (kernel profile, one 2-token window, 91.4 ms total, driver 8860)
 
 | Kernel group | ms |
