@@ -25,19 +25,22 @@ if (Test-Path $pack) { Write-Host "The pack is already there: $pack" -Foreground
 # The drafter: RadixArk/Qwen4-35B-A3B-Dflash2, pinned to the revision this release was tested with.
 $rev = "e2d573467f835d61d460885e34eb2b0fdd52f187"
 $files = [ordered]@{
-    "config.json"       = "62812584D0CB5A1824A8141D7996CD546A97DF952FE785A8E6E0C07E96A0801F"
-    "model.safetensors" = "50DD263ECEE4E8E8EC26C1A7C3D3B9630450305483C35CAD2F4B60CB7AD3DC9D"
+    "config.json"       = @{ sha = "62812584D0CB5A1824A8141D7996CD546A97DF952FE785A8E6E0C07E96A0801F"; bytes = 2072 }
+    "model.safetensors" = @{ sha = "50DD263ECEE4E8E8EC26C1A7C3D3B9630450305483C35CAD2F4B60CB7AD3DC9D"; bytes = 790326352 }
 }
 $src = Join-Path (Split-Path $pack) "src"
 New-Item -ItemType Directory $src -Force | Out-Null
 foreach ($name in $files.Keys) {
     $dst = Join-Path $src $name
-    if (-not (Test-Path $dst) -or (Get-FileHash $dst).Hash -ne $files[$name]) {
+    $want = $files[$name]
+    # A full-size file with the wrong content is downloaded again from the start; a shorter one (an interrupted download) is resumed.
+    if ((Test-Path $dst) -and (Get-Item $dst).Length -ge $want.bytes -and (Get-FileHash $dst).Hash -ne $want.sha) { Remove-Item $dst }
+    if (-not (Test-Path $dst) -or (Get-Item $dst).Length -lt $want.bytes) {
         Write-Host "Downloading $name ..." -ForegroundColor Cyan
-        & curl.exe -L --fail -o $dst "https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2/resolve/$rev/$name"
-        if ($LASTEXITCODE -ne 0) { Fail "the download of $name failed (curl exit $LASTEXITCODE)" }
+        & curl.exe -L --fail -C - --retry 20 --retry-delay 5 -o $dst "https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2/resolve/$rev/$name"
+        if ($LASTEXITCODE -ne 0) { Fail "the download of $name stopped (curl exit $LASTEXITCODE). Run this again: it continues where it stopped." }
     }
-    if ((Get-FileHash $dst).Hash -ne $files[$name]) { Fail "$name does not match the tested file (SHA-256). Delete $dst and run this again." }
+    if ((Get-Item $dst).Length -ne $want.bytes -or (Get-FileHash $dst).Hash -ne $want.sha) { Fail "$name does not match the tested file (size or SHA-256). Run this again: it downloads it once more." }
     Write-Host "$name OK" -ForegroundColor Green
 }
 

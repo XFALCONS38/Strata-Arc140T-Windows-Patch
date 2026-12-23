@@ -6,8 +6,9 @@ other models are not supported by this patch. This is an unofficial patch on top
 
 > **Tested:** this guide was followed step by step on the test laptop (Intel driver 32.0.101.9150), in fresh folders from step 3
 > on. The model downloads in step 6 were checked by link (both resolve to the listed sizes) instead of being downloaded again;
-> the files already on the laptop match the listed SHA-256. Step 9 (the DFlash2 drafter) was added with release r3: the pack it
-> makes is the one r3 was measured with, but the script itself has not yet been followed from a fresh install.
+> the files already on the laptop match the listed SHA-256. Step 9 (the DFlash2 drafter, added with release r3) was run into an
+> empty folder: it downloaded the drafter (resuming once after the connection dropped) and wrote a pack byte-identical to the one
+> r3 was measured with.
 
 ## What you need
 
