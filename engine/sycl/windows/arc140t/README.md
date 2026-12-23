@@ -74,6 +74,8 @@ keep the plain kernels.
 4. **Launcher**: set `run_config` in `launcher/settings.ini` to the run config from step 2 and start
    `launcher/Start-Strata.bat`. `Start-Strata.ps1 -DryRun` only writes `<run config>.launcher.json`. Every option in
    `settings.ini` is commented, and all speed switches it sets are exact: the output text is unchanged.
+   Since r3 the launcher drafts with DFlash2 (`dflash2 = on`): run `launcher/Make-DFlash2-Pack.bat` once before the first start
+   (it downloads and packs the drafter; INSTALL.md step 9), or set `dflash2 = off` and `vram_reserve_mib = 768` to use the MTP layer.
 
 The run config sets `STRATA_ONE_TOKEN_COMMIT=0` (see "Kept" below). During development on driver 32.0.101.8860 the device
 was also lost at start unless `STRATA_WIN_L0_DIRECT_COPY=0` was set; the run config from `igpu_qwen4.py` does not set it,
